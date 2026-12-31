@@ -35,8 +35,8 @@ priv fn split_csv(s: str) -> Vec<str> {
 priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("bloodhound ${otlp.BLOODHOUND_VERSION} — Pure-Blood Observability, Tracing, Metrics & Alerting")
     out_ln("Usage:")
-    out_ln("  bloodhound server  [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--base-path /observability]")
-    out_ln("                     [--data ./bloodhound_data] [--ingest-token TOK] [--readonly-ui]")
+    out_ln("  bloodhound server  [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--grpc-listen 127.0.0.1:4317]")
+    out_ln("                     [--base-path /observability] [--data ./bloodhound_data] [--ingest-token TOK] [--readonly-ui]")
     out_ln("                     [--tls-cert cert.pem --tls-key key.pem] [--ca-cert ca.pem]")
     out_ln("                     [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
     out_ln("                     [--federation-peers h1:p1,h2:p2] [--b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots]")
@@ -152,6 +152,8 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let a = args[j]
         if (a == "--listen" || a == "-l") && j + 1u64 < args.len() {
             cfg.listen = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--grpc-listen" && j + 1u64 < args.len() {
+            cfg.grpc_listen = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--base-path" && j + 1u64 < args.len() {
             cfg.base_path = bhconfig.normalize_base_path(args[j + 1u64]); j = j + 2u64
         } else if a == "--key" && j + 1u64 < args.len() {

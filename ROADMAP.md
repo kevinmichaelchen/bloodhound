@@ -29,11 +29,16 @@
 - [x] **Hardened non-blocking HTTP response writer (`pkg/server/server.blood`):** Added bounded `std.sys.Poll` writable wait in `write_all_fd` on `WouldBlock`/`EAGAIN`, eliminating truncated HTML/JS responses behind reverse proxies
 - [x] **Embedded UI fixes & `node --check` CI gate (`pkg/server/ui.blood`, `tools/bloodhound_probe.py`):** Replaced `$`/`$$` JS selectors (preventing Blood `$$` interpolation collapse), fixed span attribute inspector (`attributes`), added `<- Console` navigation link when `--base-path` is set, graceful demo-mode Federation handling, and `14/14` wire probes
 
+## v0.1.5 — OTLP Protobuf (gRPC `:4317` & HTTP/Protobuf `:4318`) + CDN Cache-Busting ✅
+- [x] **Pure-Blood sans-I/O OTLP Protobuf v1 wire decoder (`pkg/otlp/proto.blood`, `caps: []`):** Decodes `ExportTraceServiceRequest`, `ExportMetricsServiceRequest` (Gauge, Sum, Histogram, double & int64), and `ExportLogsServiceRequest` plus gRPC length-prefixed framing with zero FFI and zero external dependencies
+- [x] **Dual OTLP Protobuf transport (`pkg/server/server.blood`, `pkg/config/config.blood`):** Supports both **OTLP/HTTP Protobuf** (`Content-Type: application/x-protobuf` on `:4318`) and **OTLP/gRPC over HTTP/2** (`application/grpc` with `grpc-status` / `grpc-message` HTTP/2 trailers on `:4318` or a dedicated `--grpc-listen 127.0.0.1:4317` port) so stock Go, Rust, Python, Java, .NET, and Node OTel SDKs work out of the box
+- [x] **Versioned asset cache-busting & `Cache-Control` headers (`pkg/server/ui.blood`, `pkg/server/server.blood`):** Emits `/app.js?v=<version>` with `immutable` caching and `no-cache, no-store` on HTML and unversioned `/app.js` so Cloudflare/CDN edges never serve stale dashboard JS after upgrades
+- [x] **16-part E2E probe suite (`tools/bloodhound_probe.py`):** Added Probes 15 & 16 verifying `application/x-protobuf` and live HTTP/2 `h2c` gRPC TraceService/MetricsService/LogsService export, `grpc-status: 0`/`16` trailers, and 5-byte gRPC responses
+
 ## Next Up (Prioritized Backlog)
-- [ ] **1. OTLP Protobuf receiver — both gRPC (`:4317`) and HTTP/protobuf (`application/x-protobuf` on `:4318`):** Shared pure-Blood `caps: []` protobuf wire decoder for `ExportTraceServiceRequest`, `ExportMetricsServiceRequest`, and `ExportLogsServiceRequest` over existing multiplexed HTTP/2 (`http.H2Conn`) so stock Go/Rust/Python/Node/Java OTel SDKs work out of the box
-- [ ] **2. Rich trace/log search & generalized metric/P99 alerting:** Filter traces by `service`, `status=error`, `min_duration_ms`, and attributes; alert on any scraped metric or P99 threshold with Slack/Discord/email webhook templates
-- [ ] **3. Built-in host/process metrics (`--host-metrics`):** Collect CPU, RAM, load, disk, and open FDs from `/proc` (Linux) and `sysctl` (macOS) without running `node_exporter`
-- [ ] **4. Downsampled rollups (`1m` / `1h` SQLite buckets):** Keep 30+ days of compact dashboard history alongside short raw-row retention
+- [ ] **1. Rich trace/log search & generalized metric/P99 alerting:** Filter traces by `service`, `status=error`, `min_duration_ms`, and attributes; alert on any scraped metric or P99 threshold with Slack/Discord/email webhook templates
+- [ ] **2. Built-in host/process metrics (`--host-metrics`):** Collect CPU, RAM, load, disk, and open FDs from `/proc` (Linux) and `sysctl` (macOS) without running `node_exporter`
+- [ ] **3. Downsampled rollups (`1m` / `1h` SQLite buckets):** Keep 30+ days of compact dashboard history alongside short raw-row retention
 - [ ] PromQL range-query subset (`rate()`, `histogram_quantile()`, label matchers)
 - [ ] Native Blood-to-Wasm (`wasm32`) zero-JS dashboard island replacing the embedded client script
 - [ ] Multi-region `bloodhound` fleet alert correlation & PagerDuty/Slack native webhook templates

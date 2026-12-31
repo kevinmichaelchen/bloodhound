@@ -23,6 +23,7 @@ import http.client
 import http.server
 import json
 import os
+import struct
 import shutil
 import signal
 import socket
@@ -356,14 +357,14 @@ def main():
         )
         procs.append(proc)
         assert wait_ready(bh_port), "bloodhound failed to start"
-        print("[PASS] 1/14 bloodhound /health ready")
+        print("[PASS] 1/16 bloodhound /health ready")
 
         # Probe 2: Embedded blood-web dashboard HTML & JS
         st_html, html = http_req(bh_port, "GET", "/")
         st_js, js = http_req(bh_port, "GET", "/app.js")
         assert st_html == 200 and "bloodhound" in html and "HDR Latency Percentiles" in html and "Federation" in html
         assert st_js == 200 and "/api/endpoints" in js and "/api/federation" in js
-        print("[PASS] 2/14 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
+        print("[PASS] 2/16 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
 
         # Probe 3: OTLP trace ingest, Bearer auth, Golden Signals, waterfall & HDR P50/P95/P99
         now_ns = int(time.time() * 1_000_000_000)
@@ -425,7 +426,7 @@ def main():
         assert st_ep == 200 and len(ep["endpoints"]) == 1
         assert ep["endpoints"][0]["endpoint"] == "GET /api/counter"
         assert 1950 <= ep["endpoints"][0]["p99_us"] <= 2000
-        print("[PASS] 3/14 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
+        print("[PASS] 3/16 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
 
         # Probe 4: Logs + trace correlation
         ndjson = json.dumps({"service": "petard", "level": "INFO", "msg": "vm restored in 9us", "trace_id": tid}) + "\n"
@@ -434,7 +435,7 @@ def main():
         st_lq, lq_body = http_req(bh_port, "GET", f"/api/logs?trace_id={tid}")
         lq = json.loads(lq_body)
         assert st_lq == 200 and len(lq["logs"]) == 1 and lq["logs"][0]["trace_id"] == tid
-        print("[PASS] 4/14 Log ingest & trace_id correlation verified")
+        print("[PASS] 4/16 Log ingest & trace_id correlation verified")
 
         # Probe 5: HTTP Prometheus scraping + self-/metrics HDR quantile exposition
         scraped = False
@@ -448,7 +449,7 @@ def main():
         st_pm, pm = http_req(bh_port, "GET", "/metrics")
         assert st_pm == 200 and "bloodhound_spans_ingested_total 21" in pm
         assert 'bloodhound_service_latency_us{service="bloodbal",quantile="0.99"}' in pm, pm
-        print("[PASS] 5/14 Prometheus scraping & self-/metrics HDR exposition verified")
+        print("[PASS] 5/16 Prometheus scraping & self-/metrics HDR exposition verified")
 
         # Probe 6: Synthetic monitor UP -> DOWN (webhook FIRING) -> RECOVERED (webhook RESOLVED)
         target_state["healthy"] = False
@@ -464,7 +465,7 @@ def main():
                 break
             time.sleep(0.25)
         assert any(w.get("state") == "resolved" for w in webhooks), f"missing resolved webhook: {webhooks}"
-        print("[PASS] 6/14 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
+        print("[PASS] 6/16 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
 
         # Probe 7: HTTP/2 h2c check
         h2 = subprocess.run(
@@ -472,7 +473,7 @@ def main():
             capture_output=True, text=True, timeout=5,
         )
         assert h2.returncode == 0 and "HTTP/2 200" in h2.stdout and '"http2":true' in h2.stdout, h2.stdout
-        print("[PASS] 7/14 HTTP/2 h2c prior-knowledge verified")
+        print("[PASS] 7/16 HTTP/2 h2c prior-knowledge verified")
 
         # Probe 8: b4 (4+2 RS) cold snapshot upload via AWS-LC SigV4 + BLAKE3 + valid SQLite 3 header
         st_sn_unauth, _ = http_req(bh_port, "POST", "/api/snapshot")
@@ -489,7 +490,7 @@ def main():
         assert "/bh-cold-archive/latest.json" in b4_objects
         man = json.loads(b4_objects["/bh-cold-archive/latest.json"].decode("utf-8"))
         assert man["key"] == sn["key"] and man["spans"] == 21
-        print("[PASS] 8/14 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
+        print("[PASS] 8/16 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
 
         # Probe 9: Real HTTPS (AWS-LC TLS 1.3) scraping & synthetic monitor verified
         tls_scraped = False
@@ -504,7 +505,7 @@ def main():
         mons = json.loads(mon_body)["monitors"]
         tls_mon = [m for m in mons if m["name"] == "tls-health"][0]
         assert tls_mon["state"] == "ok" and tls_mon["last_status"] == 200, tls_mon
-        print("[PASS] 9/14 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
+        print("[PASS] 9/16 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
 
         # Probe 10: 2-node Ed25519 Peer mTLS 1.3 Federation (unauthenticated rejected, Peer A -> Peer B succeeds)
         # First confirm a raw HTTPS client without MTLS1/AUTH1 proof cannot reach Peer B's /health
@@ -522,7 +523,7 @@ def main():
         fed = json.loads(fed_body)
         assert st_fed == 200 and fed["mtls"] is True and len(fed["peers"]) == 1, fed
         assert fed["peers"][0]["ok"] is True and fed["peers"][0]["status"] == 200 and "overview" in fed["peers"][0], fed
-        print("[PASS] 10/14 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
+        print("[PASS] 10/16 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
 
         # Probe 11: Public --readonly-ui fail-closed mode + /api/federation redaction + --base-path + security headers
         ro1_port = free_port()
@@ -579,7 +580,7 @@ def main():
         assert st_w200 == 200
         st_pub_ep, _ = http_req(ro2_port, "GET", "/api/endpoints")
         assert st_pub_ep == 200
-        print("[PASS] 11/14 Public --readonly-ui fail-closed, --base-path /observability, /api/federation redaction & security headers verified")
+        print("[PASS] 11/16 Public --readonly-ui fail-closed, --base-path /observability, /api/federation redaction & security headers verified")
 
         # Probe 12: Full b4 cold archive restore CLI (`bloodhound restore --b4 ...`) -> restart -> verify 21 spans + HDR survive!
         restored_dir = os.path.join(tmp, "restored_data")
@@ -606,7 +607,7 @@ def main():
         rov = json.loads(rov_body)
         r_bb = [s for s in rov["services"] if s["service"] == "bloodbal"][0]
         assert st_rov == 200 and r_bb["spans"] == 20 and 1950 <= r_bb["p99_us"] <= 2000, rov
-        print("[PASS] 12/14 b4 cold archive restore CLI (BLAKE3 verified + DNS localhost + full HDR persistence) verified")
+        print("[PASS] 12/16 b4 cold archive restore CLI (BLAKE3 verified + DNS localhost + full HDR persistence) verified")
 
         # Probe 13: Re-entrant OTLP monitor (monitored daemon synchronously POSTs OTLP span back to bloodhound during GET /health!)
         reent_bh_port = free_port()
@@ -673,7 +674,7 @@ def main():
                     break
             time.sleep(0.15)
         assert reent_ok, "re-entrant OTLP monitor did not complete cleanly with both monitor OK and OTLP span ingested!"
-        print("[PASS] 13/14 Non-blocking Poll outbound probes (re-entrant OTLP monitor, zero A->B->A deadlock) verified")
+        print("[PASS] 13/16 Non-blocking Poll outbound probes (re-entrant OTLP monitor, zero A->B->A deadlock) verified")
 
         # Probe 14: Time-series API (/api/timeseries) returns span_series (HDR P50/P95/P99) + metric_series + metric_names
         st_ts, ts_body = http_req(bh_port, "GET", "/api/timeseries?window_ms=3600000&buckets=12")
@@ -682,9 +683,156 @@ def main():
         assert sum(b["count"] for b in ts_obj["span_series"]) >= 20, ts_obj["span_series"]
         assert max(b["p99_us"] for b in ts_obj["span_series"]) >= 1900, ts_obj["span_series"]
         assert len(ts_obj.get("metric_names", [])) >= 1 and len(ts_obj.get("metric_series", [])) == 12, ts_obj
-        print("[PASS] 14/14 Time-series API (/api/timeseries span HDR + metric buckets) & app.js syntax verified")
+        print("[PASS] 14/16 Time-series API (/api/timeseries span HDR + metric buckets) & app.js syntax verified")
 
-        print("Summary: 14/14 Bloodhound v0.1.4 E2E observability probes passed!")
+        # Helpers to build real OTLP Protobuf wire messages (zero external python deps)
+        def pb_varint(v):
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def pb_bytes(fnum, payload):
+            return pb_varint((fnum << 3) | 2) + pb_varint(len(payload)) + payload
+
+        def pb_fixed64(fnum, val):
+            return pb_varint((fnum << 3) | 1) + struct.pack("<Q", val)
+
+        def pb_kv_str(k, v):
+            av = pb_bytes(1, v.encode("utf-8"))
+            return pb_bytes(1, k.encode("utf-8")) + pb_bytes(2, av)
+
+        def grpc_frame(payload):
+            return b"\x00" + struct.pack(">I", len(payload)) + payload
+
+        # Probe 15: OTLP/HTTP Protobuf (`Content-Type: application/x-protobuf`) traces on main port
+        now_ns = int(time.time() * 1e9)
+        pb_span = (
+            pb_bytes(1, bytes.fromhex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+            + pb_bytes(2, bytes.fromhex("1234567890abcdef"))
+            + pb_bytes(5, b"POST /pb-http")
+            + pb_varint((6 << 3) | 0) + pb_varint(2)
+            + pb_fixed64(7, now_ns)
+            + pb_fixed64(8, now_ns + 4_200_000)
+            + pb_bytes(9, pb_kv_str("otlp.proto", "http-protobuf"))
+        )
+        pb_trace_req = pb_bytes(
+            1,
+            pb_bytes(1, pb_bytes(1, pb_kv_str("service.name", "pb-http-svc")))
+            + pb_bytes(2, pb_bytes(2, pb_span)),
+        )
+        hc_pb = http.client.HTTPConnection("127.0.0.1", bh_port, timeout=5.0)
+        hc_pb.request(
+            "POST", "/v1/traces", body=pb_trace_req,
+            headers={"Content-Type": "application/x-protobuf", "Authorization": "Bearer bh-secret"},
+        )
+        rp_pb = hc_pb.getresponse()
+        rp_body = rp_pb.read()
+        hc_pb.close()
+        assert rp_pb.status == 200 and "protobuf" in (rp_pb.getheader("Content-Type") or ""), (rp_pb.status, rp_pb.getheader("Content-Type"), rp_body)
+        st_pbt, pbt_body = http_req(bh_port, "GET", "/api/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        pbt_json = json.loads(pbt_body)
+        assert st_pbt == 200 and len(pbt_json["spans"]) == 1 and pbt_json["spans"][0]["service"] == "pb-http-svc" and pbt_json["spans"][0]["duration_us"] == 4200, pbt_json
+        print("[PASS] 15/16 OTLP/HTTP Protobuf (application/x-protobuf) trace ingest verified")
+
+        # Probe 16: Dedicated OTLP/gRPC listener (`--grpc-listen`) over HTTP/2 h2c with trailers (`grpc-status: 0` & `16`)
+        grpc_http_port = free_port()
+        grpc_port = free_port()
+        grpc_proc = subprocess.Popen(
+            [
+                bin_path, "server",
+                "--listen", f"127.0.0.1:{grpc_http_port}",
+                "--grpc-listen", f"127.0.0.1:{grpc_port}",
+                "--data", os.path.join(tmp, "grpc_data"),
+                "--ingest-token", "grpc-tok",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        procs.append(grpc_proc)
+        assert wait_ready(grpc_http_port), "bloodhound --grpc-listen failed to start"
+        st_gh, gh_body = http_req(grpc_http_port, "GET", "/health")
+        assert st_gh == 200 and '"grpc":true' in gh_body and '"otlp_protobuf":true' in gh_body, gh_body
+
+        g_span = (
+            pb_bytes(1, bytes.fromhex("cccccccccccccccccccccccccccccccc"))
+            + pb_bytes(2, bytes.fromhex("abcdef0123456789"))
+            + pb_bytes(5, b"RPC /Orders/Create")
+            + pb_varint((6 << 3) | 0) + pb_varint(2)
+            + pb_fixed64(7, now_ns)
+            + pb_fixed64(8, now_ns + 7_500_000)
+            + pb_bytes(9, pb_kv_str("rpc.system", "grpc"))
+        )
+        g_trace_frame = grpc_frame(pb_bytes(
+            1,
+            pb_bytes(1, pb_bytes(1, pb_kv_str("service.name", "go-grpc-orders")))
+            + pb_bytes(2, pb_bytes(2, g_span)),
+        ))
+        g_dp = pb_fixed64(3, now_ns) + pb_fixed64(4, struct.unpack("<Q", struct.pack("<d", 99.5))[0])
+        g_metric_frame = grpc_frame(pb_bytes(
+            1,
+            pb_bytes(1, pb_bytes(1, pb_kv_str("service.name", "go-grpc-orders")))
+            + pb_bytes(2, pb_bytes(2, pb_bytes(1, b"grpc_inflight") + pb_bytes(5, pb_bytes(1, g_dp)))),
+        ))
+        g_log_rec = (
+            pb_fixed64(1, now_ns)
+            + pb_varint((2 << 3) | 0) + pb_varint(17)
+            + pb_bytes(5, pb_bytes(1, b"order committed via grpc"))
+            + pb_bytes(9, bytes.fromhex("cccccccccccccccccccccccccccccccc"))
+        )
+        g_log_frame = grpc_frame(pb_bytes(
+            1,
+            pb_bytes(1, pb_bytes(1, pb_kv_str("service.name", "go-grpc-orders")))
+            + pb_bytes(2, pb_bytes(2, g_log_rec)),
+        ))
+
+        def curl_grpc(path, frame_bytes, token=None):
+            f_in = os.path.join(tmp, "grpc_req.bin")
+            f_out = os.path.join(tmp, "grpc_resp.bin")
+            with open(f_in, "wb") as fh:
+                fh.write(frame_bytes)
+            cmd = [
+                "curl", "-sS", "-v", "--http2-prior-knowledge",
+                "-X", "POST",
+                "-H", "Content-Type: application/grpc",
+                "-H", "TE: trailers",
+                "--data-binary", f"@{f_in}",
+                "-o", f_out,
+                f"http://127.0.0.1:{grpc_port}{path}",
+            ]
+            if token:
+                cmd[6:6] = ["-H", f"Authorization: Bearer {token}"]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            body = open(f_out, "rb").read() if os.path.exists(f_out) else b""
+            return r.returncode, r.stderr, body
+
+        rc_u, err_u, _ = curl_grpc("/opentelemetry.proto.collector.trace.v1.TraceService/Export", g_trace_frame)
+        assert rc_u == 0 and "grpc-status: 16" in err_u.lower(), err_u
+
+        for gpath, gframe in [
+            ("/opentelemetry.proto.collector.trace.v1.TraceService/Export", g_trace_frame),
+            ("/opentelemetry.proto.collector.metrics.v1.MetricsService/Export", g_metric_frame),
+            ("/opentelemetry.proto.collector.logs.v1.LogsService/Export", g_log_frame),
+        ]:
+            rc_g, err_g, b_g = curl_grpc(gpath, gframe, token="grpc-tok")
+            assert rc_g == 0 and "content-type: application/grpc" in err_g.lower() and "grpc-status: 0" in err_g.lower(), (gpath, err_g)
+            assert b_g == b"\x00\x00\x00\x00\x00", (gpath, b_g)
+
+        st_go, go_body = http_req(grpc_http_port, "GET", "/api/traces/cccccccccccccccccccccccccccccccc")
+        go_json = json.loads(go_body)
+        assert st_go == 200 and len(go_json["spans"]) == 1 and go_json["spans"][0]["service"] == "go-grpc-orders" and go_json["spans"][0]["duration_us"] == 7500, go_json
+        st_gm, gm_body = http_req(grpc_http_port, "GET", "/api/metrics?name=grpc_inflight")
+        assert st_gm == 200 and "99.5" in gm_body and "go-grpc-orders" in gm_body, gm_body
+        st_gl, gl_body = http_req(grpc_http_port, "GET", "/api/logs?trace_id=cccccccccccccccccccccccccccccccc")
+        assert st_gl == 200 and "order committed via grpc" in gl_body and '"severity":"ERROR"' in gl_body, gl_body
+        print("[PASS] 16/16 OTLP/gRPC over HTTP/2 h2c (--grpc-listen, Trace/Metrics/Logs, trailers grpc-status:0/16) verified")
+
+        print("Summary: 16/16 Bloodhound v0.1.5 E2E observability probes passed!")
     finally:
         for p in procs:
             stop_proc(p)

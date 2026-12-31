@@ -28,6 +28,7 @@ pub struct AlertRule {
 
 pub struct Config {
     pub listen: str
+    pub grpc_listen: str
     pub base_path: str
     pub data_dir: str
     pub ingest_token: str
@@ -56,6 +57,7 @@ pub struct Config {
 pub fn Config.defaults() -> Config {
     Config {
         listen: "127.0.0.1:4318",
+        grpc_listen: "",
         base_path: "",
         data_dir: "./bloodhound_data",
         ingest_token: "",
@@ -164,6 +166,7 @@ pub fn normalize_base_path(raw: str) -> str {
 
 priv fn apply_server_entries(mut cfg: Config, es: Vec<toml.Entry>) {
     cfg.listen = entries_str(es, "listen", cfg.listen)
+    cfg.grpc_listen = entries_str(es, "grpc_listen", cfg.grpc_listen)
     cfg.base_path = normalize_base_path(entries_str(es, "base_path", cfg.base_path))
     cfg.data_dir = entries_str(es, "data_dir", cfg.data_dir)
     cfg.ingest_token = entries_str(es, "ingest_token", cfg.ingest_token)

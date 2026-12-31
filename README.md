@@ -8,7 +8,7 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 
 ## Highlights
 
-- **OTLP/HTTP JSON Receiver (`:4318`):** Plug-and-play ingestion for `POST /v1/traces`, `POST /v1/metrics`, and `POST /v1/logs` (plus NDJSON logs) with constant-time Bearer `--ingest-token` authentication. Works out of the box with `bloodbal`, `bloodmist`, `bloodkey`, `b4`, `bloodrow`, `bloodpact`, and any standard OpenTelemetry SDK.
+- **OTLP/gRPC (`:4317`) & OTLP/HTTP JSON + Protobuf (`:4318`):** Plug-and-play ingestion for `POST /v1/{traces,metrics,logs}` (`application/json` & `application/x-protobuf`) and standard OTLP/gRPC over HTTP/2 (`TraceService/Export`, `MetricsService/Export`, `LogsService/Export` with `grpc-status` trailers via `--grpc-listen 127.0.0.1:4317` or shared on `:4318`) — decoded by a pure `caps: []` wire parser with constant-time Bearer `--ingest-token` auth. Works out of the box with Bloodstack daemons **and** stock Go, Rust, Python, Java, .NET, and Node OpenTelemetry SDKs.
 - **HDR Latency Percentiles (`pkg/hdr`, `caps: []`):** Fixed-memory 22.5 KiB log-linear HDR histograms (`0..255 µs` 1 µs exact, `<=0.39%` relative error up to 268 s) computing real **P50 / P95 / P99** per service (`/api/overview`), per endpoint (`/api/endpoints`), and in Prometheus `/metrics` (`bloodhound_service_latency_us`).
 - **Non-Blocking HTTP & HTTPS (`tls.Tls` + `std.sys.Dns`) Scraping, Monitors & Webhooks:** Resolves real DNS hostnames (`https://demo.bloodstack.org/health`) and IPs, runs plain-HTTP scrapes and synthetic monitors asynchronously on the `std.sys.Poll` reactor (zero A→B→A re-entrant OTLP deadlocks, bounded 3s read timeouts), supports HTTPS (`--ca-cert` or OS roots), evaluates error-rate rules (`[[alerts]]`), and dispatches deduplicated `firing → resolved` JSON webhooks.
 - **`b4` (`4+2` RS) Cold Snapshot Archiving & Restore CLI:** Checkpoints the `bsqlite` WAL, hashes the snapshot with BLAKE3-128, and uploads `<bucket>/bloodhound-<ts>.sqlite` + `latest.json` via AWS-LC `AWS4-HMAC-SHA256` SigV4 (`--snapshot-interval-sec` or `POST /api/snapshot`). Restore any snapshot fail-closed with `bloodhound restore --b4 ...` (verifies SQLite 3 magic + BLAKE3-128).
@@ -29,8 +29,8 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 # 1. Check, lint (0 findings), test, and build target/bloodhound
 ./scripts/build.sh
 
-# 2. Run single-binary observability server on http://127.0.0.1:4318
-./target/bloodhound server --config examples/bloodhound.toml
+# 2. Run single-binary observability server (HTTP :4318 + OTLP/gRPC :4317)
+./target/bloodhound server --config examples/bloodhound.toml --grpc-listen 127.0.0.1:4317
 
 # 3. Or run in public read-only UI mode behind a reverse proxy (with b4 cold archiving)
 ./target/bloodhound server --listen 127.0.0.1:4318 --base-path /observability \
@@ -49,7 +49,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
 ./target/bloodhound --top --target 127.0.0.1:4318
 ./target/bloodhound query endpoints --target 127.0.0.1:4318
 
-# 7. Run the 14-part E2E observability probe
+# 7. Run the 16-part E2E observability probe (incl. live OTLP/gRPC + HTTP/protobuf)
 python3 tools/bloodhound_probe.py ./target/bloodhound
 ```
 

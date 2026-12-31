@@ -5,6 +5,7 @@ priv const MAX_REQ_BODY: u64 = 4_194_304u64
 priv const IDLE_TIMEOUT_MS: i64 = 30_000i64
 priv const OUTBOUND_TIMEOUT_MS: i64 = 3_000i64
 priv const TOKEN_LISTENER: u64 = 1u64
+priv const TOKEN_GRPC_LISTENER: u64 = 2u64
 priv const TOKEN_CLIENT_BASE: u64 = 100u64
 priv const TOKEN_OUTBOUND_BASE: u64 = 2000u64
 priv const MAX_CLIENTS: u64 = 128u64
@@ -35,6 +36,7 @@ priv struct ParsedReq {
     path: str
     query: str
     auth: str
+    content_type: str = ""
     body: Vec<u8>
     close_after: bool = false
 }
@@ -45,6 +47,10 @@ priv struct HttpReply {
     body: str
     is_sse: bool = false
     cache_control: str = ""
+    has_binary: bool = false
+    body_bytes: Vec<u8> = []
+    grpc_status: str = ""
+    grpc_message: str = ""
 }
 
 priv struct ClientSlot {
@@ -241,6 +247,7 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
     }
     let content_len = 0u64
     let auth = ""
+    let content_type = ""
     let close_after = false
     for i in 1u64..lines.len() {
         let ln = lines[i]
@@ -255,12 +262,14 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
             content_len = parse_u64_default(v, 0u64)
         } else if k == "authorization" {
             auth = v
+        } else if k == "content-type" {
+            content_type = v
         } else if k == "connection" && ascii_lower(v).contains("close") {
             close_after = true
         }
     }
     if content_len > MAX_REQ_BODY {
-        return .Some((ParsedReq { method: "ERR_TOO_LARGE", path, query, auth, body: [], close_after: true }, buf.len()))
+        return .Some((ParsedReq { method: "ERR_TOO_LARGE", path, query, auth, content_type, body: [], close_after: true }, buf.len()))
     }
     let body_start = hend + 4u64
     let total = body_start + content_len
@@ -270,7 +279,7 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
     } else {
         []
     }
-    .Some((ParsedReq { method, path, query, auth, body, close_after }, total))
+    .Some((ParsedReq { method, path, query, auth, content_type, body, close_after }, total))
 }
 
 priv fn strip_base_path(path: str, base_path: str) -> str {
@@ -284,7 +293,8 @@ priv fn strip_base_path(path: str, base_path: str) -> str {
 }
 
 priv fn format_h1_response(rep: HttpReply, close_after: bool) -> Vec<u8> {
-    let bb = std.bytes.of_str(rep.body)
+    let sb = std.bytes.of_str(rep.body)
+    let bb = if rep.has_binary { rep.body_bytes.view_of() } else { sb.view_of() }
     let out = std.bytes.Bytes.with_capacity(bb.len() + 320u64)
     if rep.is_sse {
         out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: keep-alive\r\n\r\n")
@@ -292,7 +302,8 @@ priv fn format_h1_response(rep: HttpReply, close_after: bool) -> Vec<u8> {
     } else {
         let conn_hdr = if close_after { "close" } else { "keep-alive" }
         let cc_line = if !rep.cache_control.is_empty() { "Cache-Control: ${rep.cache_control}\r\n" } else { "" }
-        out.push_str("HTTP/1.1 ${rep.status}\r\nContent-Type: ${rep.content_type}\r\nContent-Length: ${bb.len()}\r\n${cc_line}X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nServer: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: ${conn_hdr}\r\n\r\n")
+        let gs_line = if !rep.grpc_status.is_empty() { "Grpc-Status: ${rep.grpc_status}\r\n" } else { "" }
+        out.push_str("HTTP/1.1 ${rep.status}\r\nContent-Type: ${rep.content_type}\r\nContent-Length: ${bb.len()}\r\n${cc_line}${gs_line}X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nServer: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: ${conn_hdr}\r\n\r\n")
         out.push_bytes(bb)
     }
     vec_from_slice(out.view_of())
@@ -356,7 +367,7 @@ priv fn handle_request(
     if req.method == "GET" && route == "/health" {
         let st = store.stats()
         let b4_on = !cfg.b4_endpoint.is_empty() && !cfg.b4_bucket.is_empty()
-        let body = "{\"ok\":true,\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"tls\":${tls_enabled},\"peer_mtls\":${peer_mtls_enabled},\"readonly_ui\":${cfg.readonly_ui},\"b4_archive\":${b4_on},\"base_path\":\"${otlp.json_escape(cfg.base_path)}\",\"http2\":true,\"crypto_backend\":\"blood-tls-awslc\",\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"last_snapshot_key\":\"${otlp.json_escape(store.last_snapshot_key)}\",\"last_snapshot_blake3\":\"${otlp.json_escape(store.last_snapshot_blake3)}\",\"db_size_bytes\":${st.db_size_bytes}}"
+        let body = "{\"ok\":true,\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"tls\":${tls_enabled},\"peer_mtls\":${peer_mtls_enabled},\"readonly_ui\":${cfg.readonly_ui},\"b4_archive\":${b4_on},\"base_path\":\"${otlp.json_escape(cfg.base_path)}\",\"http2\":true,\"grpc\":true,\"grpc_listen\":\"${otlp.json_escape(cfg.grpc_listen)}\",\"otlp_protobuf\":true,\"crypto_backend\":\"blood-tls-awslc\",\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"last_snapshot_key\":\"${otlp.json_escape(store.last_snapshot_key)}\",\"last_snapshot_blake3\":\"${otlp.json_escape(store.last_snapshot_blake3)}\",\"db_size_bytes\":${st.db_size_bytes}}"
         return HttpReply { status: "200 OK", content_type: "application/json", body }
     }
     if req.method == "GET" && route == "/metrics" {
@@ -364,21 +375,75 @@ priv fn handle_request(
         return HttpReply { status: "200 OK", content_type: "text/plain; version=0.0.4", body: build_prom_self_metrics(store.stats(), trackers, hdr_prom) }
     }
 
-    // OTLP / NDJSON Ingest endpoints
+    // OTLP/gRPC over HTTP/2 (`application/grpc` on :4317 or :4318)
+    let is_grpc_trace = route == "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+    let is_grpc_metrics = route == "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+    let is_grpc_logs = route == "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+    if req.method == "POST" && (is_grpc_trace || is_grpc_metrics || is_grpc_logs) {
+        if check_write_auth(cfg, req.auth) is .Some(err_rep) {
+            let gcode = if err_rep.status.starts_with("403") { "7" } else { "16" }
+            let gmsg = if err_rep.status.starts_with("403") { "readonly-ui mode: writes require ingest_token" } else { "invalid ingest token" }
+            return HttpReply { status: "200 OK", content_type: "application/grpc", body: "", has_binary: true, body_bytes: [], grpc_status: gcode, grpc_message: gmsg }
+        }
+        let frames_res: Result<Vec<Vec<u8>>, otlp.GrpcFrameError> = try { .Ok(otlp.unwrap_grpc_frames(req.body.view_of())?) } catch { e => .Err(e) }
+        match move frames_res {
+            .Ok(frames) => {
+                for fi in 0u64..frames.len() {
+                    let fb = frames[fi].view_of()
+                    if is_grpc_trace {
+                        let spans = otlp.parse_otlp_traces_proto(fb, now_ms)
+                        let _ = store.insert_spans(spans.view_of(), now_ms)
+                    } else if is_grpc_metrics {
+                        let samples = otlp.parse_otlp_metrics_proto(fb, now_ms)
+                        let _ = store.insert_metrics(samples.view_of())
+                    } else {
+                        let logs = otlp.parse_otlp_logs_proto(fb, now_ms)
+                        let _ = store.insert_logs(logs.view_of())
+                    }
+                }
+                return HttpReply {
+                    status: "200 OK",
+                    content_type: "application/grpc",
+                    body: "",
+                    has_binary: true,
+                    body_bytes: otlp.encode_grpc_empty_response(),
+                    grpc_status: "0",
+                }
+            }
+            .Err(.CompressedUnsupported) => {
+                return HttpReply { status: "200 OK", content_type: "application/grpc", body: "", has_binary: true, body_bytes: [], grpc_status: "12", grpc_message: "compressed grpc frames unsupported" }
+            }
+            .Err(.Truncated) => {
+                return HttpReply { status: "200 OK", content_type: "application/grpc", body: "", has_binary: true, body_bytes: [], grpc_status: "3", grpc_message: "truncated grpc message frame" }
+            }
+        }
+    }
+
+    // OTLP / NDJSON Ingest endpoints (JSON and Protobuf `application/x-protobuf`)
     if req.method == "POST" && (route == "/v1/traces" || route == "/v1/metrics" || route == "/v1/logs") {
         if check_write_auth(cfg, req.auth) is .Some(err_rep) { return err_rep }
+        let is_pb = ascii_lower(req.content_type).contains("protobuf")
         if route == "/v1/traces" {
-            let spans = otlp.parse_otlp_traces(req.body.view_of())
+            let spans = if is_pb { otlp.parse_otlp_traces_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_traces(req.body.view_of()) }
             let n = store.insert_spans(spans.view_of(), now_ms)
+            if is_pb {
+                return HttpReply { status: "200 OK", content_type: "application/x-protobuf", body: "", has_binary: true, body_bytes: [] }
+            }
             return HttpReply { status: "200 OK", content_type: "application/json", body: "{\"partialSuccess\":{},\"accepted_spans\":${n}}" }
         }
         if route == "/v1/metrics" {
-            let samples = otlp.parse_otlp_metrics(req.body.view_of(), now_ms)
+            let samples = if is_pb { otlp.parse_otlp_metrics_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_metrics(req.body.view_of(), now_ms) }
             let n = store.insert_metrics(samples.view_of())
+            if is_pb {
+                return HttpReply { status: "200 OK", content_type: "application/x-protobuf", body: "", has_binary: true, body_bytes: [] }
+            }
             return HttpReply { status: "200 OK", content_type: "application/json", body: "{\"partialSuccess\":{},\"accepted_metrics\":${n}}" }
         }
-        let logs = otlp.parse_otlp_logs(req.body.view_of(), now_ms)
+        let logs = if is_pb { otlp.parse_otlp_logs_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_logs(req.body.view_of(), now_ms) }
         let n = store.insert_logs(logs.view_of())
+        if is_pb {
+            return HttpReply { status: "200 OK", content_type: "application/x-protobuf", body: "", has_binary: true, body_bytes: [] }
+        }
         return HttpReply { status: "200 OK", content_type: "application/json", body: "{\"partialSuccess\":{},\"accepted_logs\":${n}}" }
     }
 
@@ -859,12 +924,14 @@ priv fn process_h2(
                 let method = "GET"
                 let raw_target = "/"
                 let auth = ""
+                let content_type = ""
                 for i in 0u64..message.headers.len() {
                     let k = std.text.from_utf8_lossy(message.headers[i].name.view_of())
                     let v = std.text.from_utf8_lossy(message.headers[i].value.view_of())
                     if k == ":method" { method = v }
                     else if k == ":path" { raw_target = v }
                     else if k == "authorization" { auth = v }
+                    else if k == "content-type" { content_type = v }
                 }
                 let path = raw_target.clone()
                 let query = ""
@@ -876,18 +943,30 @@ priv fn process_h2(
                         break
                     }
                 }
-                let parsed = ParsedReq { method, path, query, auth, body: move message.body }
+                let parsed = ParsedReq { method, path, query, auth, content_type, body: move message.body }
                 let rep = handle_request(parsed, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers, now_ms)
+                let rb: Vec<u8> = if rep.has_binary { move rep.body_bytes } else { vec_from_slice(std.bytes.of_str(rep.body)) }
                 let fields: Vec<http.H2Field> = [
                     http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str(h2_status_of(rep.status))),
                     http.H2Field.new(std.bytes.of_str("content-type"), std.bytes.of_str(rep.content_type)),
-                    http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${std.bytes.of_str(rep.body).len()}")),
-                    http.H2Field.new(std.bytes.of_str("x-content-type-options"), std.bytes.of_str("nosniff")),
-                    http.H2Field.new(std.bytes.of_str("x-frame-options"), std.bytes.of_str("DENY")),
-                    http.H2Field.new(std.bytes.of_str("server"), std.bytes.of_str("bloodhound/${otlp.BLOODHOUND_VERSION}")),
                 ]
-                let rb: Vec<u8> = vec_from_slice(std.bytes.of_str(rep.body))
-                let resp_msg = http.H2Message { headers: move fields, body: move rb, trailers: [] }
+                let trailers: Vec<http.H2Field> = []
+                if !rep.grpc_status.is_empty() {
+                    fields.push(http.H2Field.new(std.bytes.of_str("server"), std.bytes.of_str("bloodhound/${otlp.BLOODHOUND_VERSION}")))
+                    trailers.push(http.H2Field.new(std.bytes.of_str("grpc-status"), std.bytes.of_str(rep.grpc_status)))
+                    if !rep.grpc_message.is_empty() {
+                        trailers.push(http.H2Field.new(std.bytes.of_str("grpc-message"), std.bytes.of_str(rep.grpc_message)))
+                    }
+                } else {
+                    fields.push(http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${rb.len()}")))
+                    if !rep.cache_control.is_empty() {
+                        fields.push(http.H2Field.new(std.bytes.of_str("cache-control"), std.bytes.of_str(rep.cache_control)))
+                    }
+                    fields.push(http.H2Field.new(std.bytes.of_str("x-content-type-options"), std.bytes.of_str("nosniff")))
+                    fields.push(http.H2Field.new(std.bytes.of_str("x-frame-options"), std.bytes.of_str("DENY")))
+                    fields.push(http.H2Field.new(std.bytes.of_str("server"), std.bytes.of_str("bloodhound/${otlp.BLOODHOUND_VERSION}")))
+                }
+                let resp_msg = http.H2Message { headers: move fields, body: move rb, trailers: move trailers }
                 let _ = try { conn.respond(stream, move resp_msg, mut out)?; true } catch { http.H2Error { .. } => { alive = false; false } }
             }
             .Ok(.Some(_)) => {}
@@ -1003,6 +1082,35 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     let raw_l = std.os.into_raw(move listener)
     let _reg = try { std.sys.Poll.register(mut poller, raw_l, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
 
+    // Optional dedicated OTLP/gRPC HTTP/2 listener (e.g. 127.0.0.1:4317)
+    let raw_grpc_l = -1i32
+    if !cfg.grpc_listen.is_empty() {
+        let .Some(gaddr) = parse_bind(cfg.grpc_listen) else {
+            std.sys.Stdio.eprintln("bloodhound: invalid grpc_listen address: ${cfg.grpc_listen}")
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(std.os.from_raw(raw_l))
+            tls_srv_close(move tls_srv)
+            store.close()
+            return 1u8
+        }
+        let gl_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(gaddr, lopts)?) } catch { e => .Err(e) }
+        match move gl_res {
+            .Ok(gfd) => {
+                let _gnb = try { std.sys.Net.set_nonblocking(gfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                raw_grpc_l = std.os.into_raw(move gfd)
+                let _greg = try { std.sys.Poll.register(mut poller, raw_grpc_l, std.sys.Token { raw: TOKEN_GRPC_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+            }
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bloodhound: failed to bind grpc_listen ${cfg.grpc_listen}")
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Net.close_quiet(std.os.from_raw(raw_l))
+                tls_srv_close(move tls_srv)
+                store.close()
+                return 1u8
+            }
+        }
+    }
+
     // Initialize synthetic monitors + alert rule trackers
     let trackers: Vec<alert.Tracker> = []
     let last_scrape_ms: Vec<i64> = []
@@ -1032,7 +1140,8 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     let scheme = if tls_enabled { "https" } else { "http" }
     let mtls_lbl = if peer_mtls_enabled { " peer_mtls=ed25519" } else { "" }
     let ro_lbl = if cfg.readonly_ui { " readonly_ui=true" } else { "" }
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("bloodhound ${otlp.BLOODHOUND_VERSION} (OTLP + Prometheus + Logs + Monitors, HTTP/2 + AWS-LC TLS${mtls_lbl}${ro_lbl}) listening on ${scheme}://${cfg.listen} (db=${store.db_path})\n"))?; true } catch { std.sys.IoError { .. } => false }
+    let grpc_lbl = if !cfg.grpc_listen.is_empty() { " grpc=${cfg.grpc_listen}" } else { "" }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("bloodhound ${otlp.BLOODHOUND_VERSION} (OTLP JSON/Protobuf/gRPC + Prometheus + Logs + Monitors, HTTP/2 + AWS-LC TLS${mtls_lbl}${ro_lbl}${grpc_lbl}) listening on ${scheme}://${cfg.listen} (db=${store.db_path})\n"))?; true } catch { std.sys.IoError { .. } => false }
 
     let last_bg_ms = 0i64
     let last_prune_ms = now_epoch_ms()
@@ -1079,10 +1188,11 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
 
         for ei in 0u64..evs.len() {
             let tok = evs[ei].token.raw
-            if tok == TOKEN_LISTENER {
+            if tok == TOKEN_LISTENER || (raw_grpc_l >= 0i32 && tok == TOKEN_GRPC_LISTENER) {
+                let acc_raw = if tok == TOKEN_GRPC_LISTENER { raw_grpc_l } else { raw_l }
                 let acc_done = false
                 while !acc_done {
-                    let lfd = std.os.from_raw(raw_l)
+                    let lfd = std.os.from_raw(acc_raw)
                     let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(lfd)?) } catch { e => .Err(e) }
                     let _ = std.os.into_raw(move lfd)
                     match move acc_res {
