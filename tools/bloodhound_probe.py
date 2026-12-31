@@ -538,6 +538,7 @@ def main():
         for pane_id in ("pane-services", "pane-traces", "pane-metrics", "pane-logs", "pane-monitors", "pane-federation"):
             assert pane_id in rh_html, f"missing {pane_id} in /observability HTML"
         assert 'href="/"' in rh_html, "missing back-to-console link when --base-path is set"
+        assert '/observability/app.js?v=' in rh_html, "missing versioned cache-busting app.js query string"
         st_rjs, rjs = http_req(ro1_port, "GET", "/observability/app.js")
         assert st_rjs == 200 and "EventSource" in rjs and "orderSpanTree" in rjs and "renderSvgChart" in rjs
         assert "const $=s=>" not in rjs, "regressed $$ -> $ JS syntax bug!"

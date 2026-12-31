@@ -44,6 +44,7 @@ priv struct HttpReply {
     content_type: str
     body: str
     is_sse: bool = false
+    cache_control: str = ""
 }
 
 priv struct ClientSlot {
@@ -290,7 +291,8 @@ priv fn format_h1_response(rep: HttpReply, close_after: bool) -> Vec<u8> {
         out.push_bytes(bb)
     } else {
         let conn_hdr = if close_after { "close" } else { "keep-alive" }
-        out.push_str("HTTP/1.1 ${rep.status}\r\nContent-Type: ${rep.content_type}\r\nContent-Length: ${bb.len()}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nServer: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: ${conn_hdr}\r\n\r\n")
+        let cc_line = if !rep.cache_control.is_empty() { "Cache-Control: ${rep.cache_control}\r\n" } else { "" }
+        out.push_str("HTTP/1.1 ${rep.status}\r\nContent-Type: ${rep.content_type}\r\nContent-Length: ${bb.len()}\r\n${cc_line}X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nServer: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: ${conn_hdr}\r\n\r\n")
         out.push_bytes(bb)
     }
     vec_from_slice(out.view_of())
@@ -341,10 +343,15 @@ priv fn handle_request(
     let route = strip_base_path(req.path, cfg.base_path)
 
     if req.method == "GET" && (route == "/" || route == "/index.html") {
-        return HttpReply { status: "200 OK", content_type: "text/html; charset=utf-8", body: render_dashboard_html(cfg.readonly_ui, cfg.base_path) }
+        return HttpReply { status: "200 OK", content_type: "text/html; charset=utf-8", body: render_dashboard_html(cfg.readonly_ui, cfg.base_path), cache_control: "no-cache, no-store, must-revalidate" }
     }
     if req.method == "GET" && route == "/app.js" {
-        return HttpReply { status: "200 OK", content_type: "application/javascript; charset=utf-8", body: dashboard_js() }
+        let cc = if !query_param(req.query, "v").is_empty() {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache, no-store, must-revalidate"
+        }
+        return HttpReply { status: "200 OK", content_type: "application/javascript; charset=utf-8", body: dashboard_js(), cache_control: cc }
     }
     if req.method == "GET" && route == "/health" {
         let st = store.stats()

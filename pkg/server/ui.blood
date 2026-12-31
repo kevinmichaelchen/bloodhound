@@ -236,7 +236,7 @@ pub fn render_dashboard_html(readonly_ui: bool, base_path: str) -> str {
     let doc = web.Document.from_view(move h, v)
     let base_html = doc.render()
     let esc_bp = otlp.json_escape(base_path)
-    base_html.replace("</body>", "<script>window.__BH_BASE__=\"${esc_bp}\";</script><script src=\"${esc_bp}/app.js\"></script>\n</body>")
+    base_html.replace("</body>", "<script>window.__BH_BASE__=\"${esc_bp}\";</script><script src=\"${esc_bp}/app.js?v=${otlp.BLOODHOUND_VERSION}\"></script>\n</body>")
 }
 
 /// Returns the interactive client script served at `GET /app.js`.
