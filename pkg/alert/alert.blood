@@ -1,0 +1,127 @@
+/// Pure sans-I/O alert & synthetic monitor state machine with transition deduplication.
+namespace alert
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Ok
+    Pending
+    Firing
+}
+
+@derive(Copy, Eq, Show)
+pub enum Transition {
+    None
+    Fired
+    Resolved
+}
+
+pub fn State.label(s: State) -> str {
+    match s {
+        .Ok => "ok"
+        .Pending => "pending"
+        .Firing => "firing"
+    }
+}
+
+pub struct Tracker {
+    pub name: str
+    pub kind: str
+    pub target: str
+    pub state: State
+    pub for_checks: u64
+    pub consecutive_failures: u64
+    pub last_status: i64
+    pub last_latency_ms: i64
+    pub last_error: str
+    pub changed_at_ms: i64
+    pub last_checked_ms: i64
+}
+
+pub fn Tracker.new(name: str, kind: str, target: str, for_checks: u64) -> Tracker {
+    Tracker {
+        name: name.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        state: .Ok,
+        for_checks: if for_checks == 0u64 { 1u64 } else { for_checks },
+        consecutive_failures: 0u64,
+        last_status: 0i64,
+        last_latency_ms: 0i64,
+        last_error: "",
+        changed_at_ms: 0i64,
+        last_checked_ms: 0i64,
+    }
+}
+
+/// Evaluates a single probe/rule outcome and returns whether a deduplicated
+/// `Fired` or `Resolved` notification should be dispatched.
+pub fn Tracker.record(
+    mut t: Tracker,
+    ok: bool,
+    status: i64,
+    latency_ms: i64,
+    err: str,
+    now_ms: i64,
+) -> Transition {
+    t.last_status = status
+    t.last_latency_ms = latency_ms
+    t.last_checked_ms = now_ms
+    if ok {
+        t.last_error = ""
+        t.consecutive_failures = 0u64
+        let prev = t.state
+        t.state = .Ok
+        if prev == .Firing {
+            t.changed_at_ms = now_ms
+            return .Resolved
+        }
+        if prev == .Pending {
+            t.changed_at_ms = now_ms
+        }
+        return .None
+    }
+
+    t.last_error = err.clone()
+    t.consecutive_failures = t.consecutive_failures + 1u64
+    if t.consecutive_failures >= t.for_checks {
+        let prev = t.state
+        t.state = .Firing
+        if prev != .Firing {
+            t.changed_at_ms = now_ms
+            return .Fired
+        }
+        return .None
+    }
+    if t.state == .Ok {
+        t.state = .Pending
+        t.changed_at_ms = now_ms
+    }
+    .None
+}
+
+pub struct Event {
+    pub ts_ms: i64
+    pub name: str
+    pub kind: str
+    pub state: str
+    pub summary: str
+    pub detail: str
+}
+
+test "alert tracker deduplicates transitions cleanly" {
+    let t = Tracker.new("demo-edge", "synthetic", "https://demo.bloodstack.org/health", 2u64)
+    assert t.record(true, 200i64, 12i64, "", 1000i64) == .None
+    assert t.state == .Ok
+    // First failure -> Pending (no alert yet)
+    assert t.record(false, 502i64, 50i64, "HTTP 502", 2000i64) == .None
+    assert t.state == .Pending
+    // Second consecutive failure -> Fired!
+    assert t.record(false, 502i64, 55i64, "HTTP 502", 3000i64) == .Fired
+    assert t.state == .Firing
+    // Third failure while already firing -> None (deduplicated!)
+    assert t.record(false, 502i64, 60i64, "HTTP 502", 4000i64) == .None
+    assert t.state == .Firing
+    // Recovery -> Resolved!
+    assert t.record(true, 200i64, 14i64, "", 5000i64) == .Resolved
+    assert t.state == .Ok
+}

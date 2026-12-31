@@ -1,0 +1,9 @@
+/// Pure sans-I/O OTLP/HTTP JSON (traces, metrics, logs), Prometheus 0.0.4, and NDJSON parsers.
+Package {
+    name: "otlp"
+    version: "0.1.0"
+    src: "."
+    deps: []
+    caps: []
+    test_caps: []
+}

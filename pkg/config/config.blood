@@ -1,0 +1,246 @@
+/// Multi-format (`.toml`) configuration loader for `bloodhound`.
+namespace bhconfig
+
+pub struct ScrapeTarget {
+    pub name: str
+    pub url: str
+    pub interval_sec: u64
+}
+
+pub struct MonitorTarget {
+    pub name: str
+    pub url: str
+    pub interval_sec: u64
+    pub expect_status: i64
+    pub expect_substring: str
+    pub for_checks: u64
+    pub webhook_url: str
+}
+
+pub struct AlertRule {
+    pub name: str
+    pub kind: str
+    pub service: str
+    pub threshold: f64
+    pub for_checks: u64
+    pub webhook_url: str
+}
+
+pub struct Config {
+    pub listen: str
+    pub data_dir: str
+    pub ingest_token: str
+    pub readonly_ui: bool
+    pub tls_cert: str
+    pub tls_key: str
+    pub retention_hours: u64
+    pub max_rows_per_table: u64
+    pub webhook_url: str
+    pub scrapes: Vec<ScrapeTarget>
+    pub monitors: Vec<MonitorTarget>
+    pub alerts: Vec<AlertRule>
+}
+
+pub fn Config.defaults() -> Config {
+    Config {
+        listen: "127.0.0.1:4318",
+        data_dir: "./bloodhound_data",
+        ingest_token: "",
+        readonly_ui: false,
+        tls_cert: "",
+        tls_key: "",
+        retention_hours: 24u64,
+        max_rows_per_table: 50_000u64,
+        webhook_url: "",
+        scrapes: [],
+        monitors: [],
+        alerts: [],
+    }
+}
+
+priv fn entries_str(es: Vec<toml.Entry>, key: str, fallback: str) -> str {
+    for i in 0u64..es.len() {
+        if es[i].key == key {
+            match es[i].value {
+                .Str { v } => return v.clone()
+                _ => {}
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn entries_i64(es: Vec<toml.Entry>, key: str, fallback: i64) -> i64 {
+    for i in 0u64..es.len() {
+        if es[i].key == key {
+            match es[i].value {
+                .Int { v } => return v
+                _ => {}
+            }
+        }
+    }
+    fallback
+}
+
+priv fn entries_f64(es: Vec<toml.Entry>, key: str, fallback: f64) -> f64 {
+    for i in 0u64..es.len() {
+        if es[i].key == key {
+            match es[i].value {
+                .Float { v } => return v
+                .Int { v } => return v.to_f64()
+                _ => {}
+            }
+        }
+    }
+    fallback
+}
+
+priv fn entries_bool(es: Vec<toml.Entry>, key: str, fallback: bool) -> bool {
+    for i in 0u64..es.len() {
+        if es[i].key == key {
+            match es[i].value {
+                .Bool { v } => return v
+                _ => {}
+            }
+        }
+    }
+    fallback
+}
+
+priv fn apply_server_entries(mut cfg: Config, es: Vec<toml.Entry>) {
+    cfg.listen = entries_str(es, "listen", cfg.listen)
+    cfg.data_dir = entries_str(es, "data_dir", cfg.data_dir)
+    cfg.ingest_token = entries_str(es, "ingest_token", cfg.ingest_token)
+    cfg.readonly_ui = entries_bool(es, "readonly_ui", cfg.readonly_ui)
+    cfg.tls_cert = entries_str(es, "tls_cert", cfg.tls_cert)
+    cfg.tls_key = entries_str(es, "tls_key", cfg.tls_key)
+    cfg.webhook_url = entries_str(es, "webhook_url", cfg.webhook_url)
+    let rh = entries_i64(es, "retention_hours", cfg.retention_hours.to_i64())
+    if rh > 0i64 { cfg.retention_hours = rh.to_u64() }
+    let mr = entries_i64(es, "max_rows_per_table", cfg.max_rows_per_table.to_i64())
+    if mr >= 0i64 { cfg.max_rows_per_table = mr.to_u64() }
+}
+
+pub fn parse_toml_str(src: str) -> Config fails { toml.Error } {
+    let doc = toml.parse(src)?
+    let cfg = Config.defaults()
+    let top: Vec<toml.Entry> = match doc {
+        .Table { entries } => entries
+        _ => []
+    }
+
+    // Pass 1: apply [server] / top-level scalar settings first so default webhook_url is ready
+    apply_server_entries(mut cfg, top)
+    for i in 0u64..top.len() {
+        if top[i].key == "server" {
+            match top[i].value {
+                .Table { entries: se } => apply_server_entries(mut cfg, se)
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 2: parse [[scrape]], [[monitors]], [[alerts]]
+    for i in 0u64..top.len() {
+        let k = top[i].key
+        match top[i].value {
+            .Array { items } => {
+                if k == "scrape" {
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Table { entries: te } => {
+                                let name = entries_str(te, "name", "")
+                                let url = entries_str(te, "url", "")
+                                let iv = entries_i64(te, "interval_sec", 15i64)
+                                if !name.is_empty() && !url.is_empty() {
+                                    cfg.scrapes.push(ScrapeTarget {
+                                        name,
+                                        url,
+                                        interval_sec: if iv > 0i64 { iv.to_u64() } else { 15u64 },
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if k == "monitors" {
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Table { entries: te } => {
+                                let name = entries_str(te, "name", "")
+                                let url = entries_str(te, "url", "")
+                                let iv = entries_i64(te, "interval_sec", 30i64)
+                                let es = entries_i64(te, "expect_status", 200i64)
+                                let sub = entries_str(te, "expect_substring", "")
+                                let fc = entries_i64(te, "for_checks", 2i64)
+                                let wh = entries_str(te, "webhook_url", cfg.webhook_url)
+                                if !name.is_empty() && !url.is_empty() {
+                                    cfg.monitors.push(MonitorTarget {
+                                        name,
+                                        url,
+                                        interval_sec: if iv > 0i64 { iv.to_u64() } else { 30u64 },
+                                        expect_status: es,
+                                        expect_substring: sub,
+                                        for_checks: if fc > 0i64 { fc.to_u64() } else { 1u64 },
+                                        webhook_url: wh,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if k == "alerts" {
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Table { entries: te } => {
+                                let name = entries_str(te, "name", "")
+                                let kind = entries_str(te, "kind", "error_rate_pct")
+                                let svc = entries_str(te, "service", "*")
+                                let thr = entries_f64(te, "threshold", 5.0)
+                                let fc = entries_i64(te, "for_checks", 2i64)
+                                let wh = entries_str(te, "webhook_url", cfg.webhook_url)
+                                if !name.is_empty() {
+                                    cfg.alerts.push(AlertRule {
+                                        name,
+                                        kind,
+                                        service: svc,
+                                        threshold: thr,
+                                        for_checks: if fc > 0i64 { fc.to_u64() } else { 1u64 },
+                                        webhook_url: wh,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    cfg
+}
+
+pub struct ConfigError {
+    pub detail: str
+}
+
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail ConfigError { detail: "cannot read file" }
+        std.Malformed { .. } => fail ConfigError { detail: "invalid UTF-8" }
+    }
+    try { parse_toml_str(text)? } catch {
+        toml.Error { line, col, .. } => fail ConfigError { detail: "TOML parse error at ${line}:${col}" }
+    }
+}
+
+test "parse_toml_str loads server, scrapes, monitors, and alerts" {
+    let src = "[server]\nlisten = \"127.0.0.1:4318\"\nretention_hours = 12\n\n[[scrape]]\nname = \"bloodmist\"\nurl = \"http://127.0.0.1:8080/metrics\"\ninterval_sec = 10\n\n[[monitors]]\nname = \"demo\"\nurl = \"http://127.0.0.1:8080/health\"\nexpect_status = 200\nfor_checks = 1\n\n[[alerts]]\nname = \"err-spike\"\nkind = \"error_rate_pct\"\nservice = \"bloodmist\"\nthreshold = 2.5\n"
+    let cfg = parse_toml_str(src)?
+    assert cfg.retention_hours == 12u64
+    assert cfg.scrapes.len() == 1u64
+    assert cfg.monitors.len() == 1u64
+    assert cfg.alerts.len() == 1u64
+}

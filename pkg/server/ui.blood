@@ -1,0 +1,139 @@
+/// Self-contained `blood-web` SSR + interactive live observability dashboard served at `/`.
+namespace bhserver
+
+priv const UI_CSS: str = ":root{--bg:#09080b;--surface:#141018;--surface-2:#1c1622;--border:#2c2231;--text:#f6f0f4;--muted:#a494a0;--accent:#e11d48;--accent-soft:rgba(225,29,72,.14);--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif}:root[data-theme='light']{--bg:#faf7f9;--surface:#fff;--surface-2:#f4edf1;--border:#e5d8e0;--text:#191116;--muted:#61505a;--accent:#be123c;--accent-soft:rgba(190,18,60,.1)}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5}a{color:var(--accent);text-decoration:none}.top{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--border);padding:12px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:1.05rem}.pill{font-family:var(--mono);font-size:.72rem;padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);border:1px solid var(--border)}.tabs{display:flex;gap:6px;flex-wrap:wrap}.tab,.btn{font-family:var(--mono);font-size:.78rem;padding:6px 11px;border-radius:7px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);cursor:pointer}.tab.active,.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}.wrap{max-width:1180px;margin:0 auto;padding:20px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:20px}.stat,.card{background:var(--surface);border:1px solid var(--border);border-radius:11px;padding:15px}.stat .v{font-family:var(--mono);font-size:1.35rem;font-weight:800}.stat .l{font-size:.8rem;color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}.pane{display:none}.pane.active{display:block}table{width:100%;border-collapse:collapse;font-size:.85rem;background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}th,td{padding:9px 12px;border-bottom:1px solid var(--border);text-align:left}th{font-family:var(--mono);font-size:.72rem;text-transform:uppercase;color:var(--muted);background:var(--surface-2)}tr:last-child td{border-bottom:none}tr.clickable{cursor:pointer}tr.clickable:hover{background:var(--surface-2)}.mono{font-family:var(--mono);font-size:.8rem}.badge{font-family:var(--mono);font-size:.72rem;padding:2px 7px;border-radius:6px;font-weight:700}.b-ok{background:rgba(34,197,94,.16);color:var(--ok)}.b-err{background:rgba(239,68,68,.18);color:var(--err)}.b-warn{background:rgba(245,158,11,.18);color:var(--warn)}.wf-row{display:grid;grid-template-columns:220px 1fr 80px;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:.82rem}.wf-track{position:relative;height:18px;background:var(--surface-2);border-radius:4px;overflow:hidden}.wf-bar{position:absolute;top:2px;bottom:2px;border-radius:3px;min-width:4px;background:var(--accent)}.wf-bar.err{background:var(--err)}.controls{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}input{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:6px 10px;font-family:var(--mono);font-size:.8rem}.muted{color:var(--muted);font-size:.84rem}"
+
+priv const UI_JS: str = "const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];let curTab='services',curTrace='';function esc(s){return String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}function setTab(t){curTab=t;$$('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));$$('.pane').forEach(p=>p.classList.toggle('active',p.id==='pane-'+t));refresh();}async function jget(u){const r=await fetch(u);return r.json();}async function loadTrace(tid){curTrace=tid;const d=await jget('/api/traces/'+encodeURIComponent(tid));const sp=d.spans||[];if(!sp.length){$('#waterfall').innerHTML='<p class=muted>No spans found.</p>';return;}const minS=Math.min(...sp.map(x=>x.start_ns||0));const maxE=Math.max(...sp.map(x=>x.end_ns||x.start_ns||0),minS+1000);const total=Math.max(maxE-minS,1000);$('#waterfall').innerHTML='<div class=card><div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:10px\"><strong>Trace '+esc(tid)+' ('+sp.length+' spans, '+Math.round(total/1000)+' us)</strong><button class=btn onclick=\"loadLogsForTrace(\\''+esc(tid)+'\\')\">Correlated Logs</button></div>'+sp.map(x=>{const l=Math.max(0,((x.start_ns-minS)/total)*100);const w=Math.max(1,(((x.end_ns-x.start_ns)||1000)/total)*100);const isErr=x.status_code===2;return '<div class=wf-row><div class=mono><strong>'+esc(x.service)+'</strong> '+esc(x.name)+'</div><div class=wf-track><div class=\"wf-bar'+(isErr?' err':'')+'\" style=\"left:'+l.toFixed(2)+'%;width:'+Math.min(100-l,w).toFixed(2)+'%\"></div></div><div class=mono style=\"text-align:right\">'+x.duration_us+' us</div></div>';}).join('')+'</div>';}function loadLogsForTrace(tid){$('#log-trace').value=tid;setTab('logs');}async function refresh(){try{const [ov,mo]=await Promise.all([jget('/api/overview'),jget('/api/monitors')]);const t=ov.totals||{};$('#st-spans').textContent=t.spans_ingested??0;$('#st-metrics').textContent=t.metrics_ingested??0;$('#st-logs').textContent=t.logs_ingested??0;$('#st-alerts').textContent=t.alerts_recorded??0;const mlist=mo.monitors||[];const firing=mlist.filter(m=>m.state==='firing').length;$('#st-monitors').textContent=(mlist.length-firing)+'/'+mlist.length+' OK';if(curTab==='services'){const svcs=ov.services||[];$('#svc-grid').innerHTML=svcs.length?svcs.map(s=>'<div class=card><div style=\"display:flex;justify-content:space-between\"><strong>'+esc(s.service)+'</strong><span class=\"badge '+(s.errors>0?'b-err':'b-ok')+'\">'+Number(s.error_rate_pct||0).toFixed(1)+'% err</span></div><p class=muted>'+s.spans+' spans · avg '+Math.round(s.avg_us||0)+' us · max '+s.max_us+' us</p></div>').join(''):'<p class=muted>No OTLP spans ingested yet. Point OTEL_EXPORTER_OTLP_ENDPOINT=http://'+location.host+'/v1/traces at Bloodhound.</p>';}else if(curTab==='traces'){const svc=$('#trace-svc').value.trim();const d=await jget('/api/traces'+(svc?'?service='+encodeURIComponent(svc):''));const rows=d.traces||[];$('#trace-rows').innerHTML=rows.length?rows.map(r=>'<tr class=clickable onclick=\"loadTrace(\\''+esc(r.trace_id)+'\\')\"><td class=mono>'+esc(r.trace_id.slice(0,16))+'…</td><td><strong>'+esc(r.service)+'</strong></td><td class=mono>'+esc(r.name)+'</td><td>'+r.spans+'</td><td class=mono>'+r.duration_us+' us</td><td><span class=\"badge '+(r.status_code===2?'b-err':'b-ok')+'\">'+(r.status_code===2?'ERROR':'OK')+'</span></td></tr>').join(''):'<tr><td colspan=6 class=muted>No traces yet.</td></tr>';if(!curTrace&&rows.length)loadTrace(rows[0].trace_id);}else if(curTab==='metrics'){const n=$('#metric-name').value.trim();const d=await jget('/api/metrics'+(n?'?name='+encodeURIComponent(n):''));const rows=d.metrics||[];$('#metric-rows').innerHTML=rows.length?rows.map(m=>'<tr><td>'+esc(m.service)+'</td><td class=mono>'+esc(m.name)+'</td><td class=mono>'+esc(m.type)+'</td><td class=mono><strong>'+m.value+'</strong></td><td class=mono>'+esc(JSON.stringify(m.labels||{}))+'</td></tr>').join(''):'<tr><td colspan=5 class=muted>No metrics scraped or ingested yet.</td></tr>';}else if(curTab==='logs'){const tid=$('#log-trace').value.trim(),svc=$('#log-svc').value.trim();const qs=[];if(tid)qs.push('trace_id='+encodeURIComponent(tid));if(svc)qs.push('service='+encodeURIComponent(svc));const d=await jget('/api/logs'+(qs.length?'?'+qs.join('&'):''));const rows=d.logs||[];$('#log-rows').innerHTML=rows.length?rows.map(l=>'<tr><td class=mono>'+new Date(l.ts_ms).toISOString().slice(11,19)+'</td><td>'+esc(l.service)+'</td><td><span class=\"badge '+(l.severity==='ERROR'?'b-err':l.severity==='WARN'?'b-warn':'b-ok')+'\">'+esc(l.severity)+'</span></td><td class=mono>'+esc(l.body)+'</td><td class=mono>'+(l.trace_id?'<a href=# onclick=\"setTab(\\'traces\\');loadTrace(\\''+esc(l.trace_id)+'\\');return false\">'+esc(l.trace_id.slice(0,12))+'</a>':'—')+'</td></tr>').join(''):'<tr><td colspan=5 class=muted>No logs yet.</td></tr>';}else if(curTab==='monitors'){const al=await jget('/api/alerts');$('#mon-rows').innerHTML=mlist.length?mlist.map(m=>'<tr><td><strong>'+esc(m.name)+'</strong></td><td class=mono>'+esc(m.kind)+'</td><td class=mono>'+esc(m.target)+'</td><td><span class=\"badge '+(m.state==='ok'?'b-ok':m.state==='firing'?'b-err':'b-warn')+'\">'+esc(m.state.toUpperCase())+'</span></td><td class=mono>'+m.last_status+' ('+m.last_latency_ms+' ms)</td><td class=mono>'+esc(m.last_error||'—')+'</td></tr>').join(''):'<tr><td colspan=6 class=muted>No synthetic monitors or alert rules configured.</td></tr>';const arows=al.alerts||[];$('#alert-rows').innerHTML=arows.length?arows.map(a=>'<tr><td class=mono>'+new Date(a.ts_ms).toISOString()+'</td><td><strong>'+esc(a.name)+'</strong></td><td><span class=\"badge '+(a.state==='firing'?'b-err':'b-ok')+'\">'+esc(a.state.toUpperCase())+'</span></td><td>'+esc(a.summary)+'</td></tr>').join(''):'<tr><td colspan=4 class=muted>No alert events yet.</td></tr>';}}catch(e){console.error(e);}}$$('#theme-btn').onclick=()=>{const r=document.documentElement;const n=r.dataset.theme==='light'?'dark':'light';r.dataset.theme=n;try{localStorage.setItem('bh-theme',n);}catch{}};try{const t=localStorage.getItem('bh-theme');if(t)document.documentElement.dataset.theme=t;}catch{}refresh();setInterval(refresh,3000);"
+
+/// Renders the embedded `blood-web` dashboard HTML served at `GET /`.
+pub fn render_dashboard_html() -> str {
+    let v = web.View.new<web.NoMsg>()
+    v.header { v =>
+        v.class("top")
+        v.div { v =>
+            v.class("brand")
+            v.svg("0 0 32 32") { v =>
+                v.width_attr("24"); v.height_attr("24"); v.aria_hidden()
+                v.svg_rect { v =>
+                    v.attr("x", "3"); v.attr("y", "3"); v.attr("width", "26"); v.attr("height", "26"); v.attr("rx", "6")
+                    v.attr("fill", "none"); v.attr("stroke", "currentColor"); v.attr("stroke-width", "2.5")
+                }
+                v.svg_rect { v =>
+                    v.attr("x", "11"); v.attr("y", "11"); v.attr("width", "10"); v.attr("height", "10"); v.attr("rx", "2")
+                    v.attr("fill", "#e11d48")
+                }
+            }
+            v.span { v => v.text("bloodhound") }
+            v.span { v => v.class("pill"); v.text("v${otlp.BLOODHOUND_VERSION} · OTLP + PROM + LOGS") }
+        }
+        v.div { v =>
+            v.class("tabs")
+            v.button { v => v.type_attr("button"); v.class("tab active"); v.data("tab", "services"); v.attr("onclick", "setTab('services')"); v.text("Services") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "traces"); v.attr("onclick", "setTab('traces')"); v.text("Traces") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "metrics"); v.attr("onclick", "setTab('metrics')"); v.text("Metrics") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "logs"); v.attr("onclick", "setTab('logs')"); v.text("Logs") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "monitors"); v.attr("onclick", "setTab('monitors')"); v.text("Monitors & Alerts") }
+            v.button { v => v.type_attr("button"); v.class("btn"); v.id("theme-btn"); v.text("Theme") }
+        }
+    }
+
+    v.main_el { v =>
+        v.class("wrap")
+        v.div { v =>
+            v.class("stats")
+            v.div { v => v.class("stat"); v.div { v => v.class("v"); v.id("st-spans"); v.text("0") }; v.div { v => v.class("l"); v.text("OTLP Spans") } }
+            v.div { v => v.class("stat"); v.div { v => v.class("v"); v.id("st-metrics"); v.text("0") }; v.div { v => v.class("l"); v.text("Metric Samples") } }
+            v.div { v => v.class("stat"); v.div { v => v.class("v"); v.id("st-logs"); v.text("0") }; v.div { v => v.class("l"); v.text("Log Records") } }
+            v.div { v => v.class("stat"); v.div { v => v.class("v"); v.id("st-monitors"); v.text("0/0 OK") }; v.div { v => v.class("l"); v.text("Monitors") } }
+            v.div { v => v.class("stat"); v.div { v => v.class("v"); v.id("st-alerts"); v.text("0") }; v.div { v => v.class("l"); v.text("Alert Events") } }
+        }
+
+        v.section { v =>
+            v.class("pane active"); v.id("pane-services")
+            v.div { v => v.class("grid"); v.id("svc-grid") }
+        }
+
+        v.section { v =>
+            v.class("pane"); v.id("pane-traces")
+            v.div { v =>
+                v.class("controls")
+                v.input { v => v.id("trace-svc"); v.placeholder("Filter by service...") }
+                v.button { v => v.type_attr("button"); v.class("btn primary"); v.id("btn-traces"); v.text("Refresh") }
+            }
+            v.div { v => v.id("waterfall"); v.style_attr("margin-bottom:14px") }
+            v.table { v =>
+                v.thead { v => v.tr { v =>
+                    v.th { v => v.text("Trace ID") }; v.th { v => v.text("Service") }; v.th { v => v.text("Root Span") }
+                    v.th { v => v.text("Spans") }; v.th { v => v.text("Duration") }; v.th { v => v.text("Status") }
+                } }
+                v.tbody { v => v.id("trace-rows") }
+            }
+        }
+
+        v.section { v =>
+            v.class("pane"); v.id("pane-metrics")
+            v.div { v =>
+                v.class("controls")
+                v.input { v => v.id("metric-name"); v.placeholder("Filter by metric name...") }
+                v.button { v => v.type_attr("button"); v.class("btn primary"); v.id("btn-metrics"); v.text("Refresh") }
+            }
+            v.table { v =>
+                v.thead { v => v.tr { v =>
+                    v.th { v => v.text("Service") }; v.th { v => v.text("Metric") }; v.th { v => v.text("Type") }
+                    v.th { v => v.text("Value") }; v.th { v => v.text("Labels") }
+                } }
+                v.tbody { v => v.id("metric-rows") }
+            }
+        }
+
+        v.section { v =>
+            v.class("pane"); v.id("pane-logs")
+            v.div { v =>
+                v.class("controls")
+                v.input { v => v.id("log-svc"); v.placeholder("Service...") }
+                v.input { v => v.id("log-trace"); v.placeholder("Trace ID...") }
+                v.button { v => v.type_attr("button"); v.class("btn primary"); v.id("btn-logs"); v.text("Filter") }
+            }
+            v.table { v =>
+                v.thead { v => v.tr { v =>
+                    v.th { v => v.text("Time (UTC)") }; v.th { v => v.text("Service") }; v.th { v => v.text("Level") }
+                    v.th { v => v.text("Message") }; v.th { v => v.text("Trace") }
+                } }
+                v.tbody { v => v.id("log-rows") }
+            }
+        }
+
+        v.section { v =>
+            v.class("pane"); v.id("pane-monitors")
+            v.table { v =>
+                v.thead { v => v.tr { v =>
+                    v.th { v => v.text("Monitor / Rule") }; v.th { v => v.text("Kind") }; v.th { v => v.text("Target") }
+                    v.th { v => v.text("State") }; v.th { v => v.text("Last Check") }; v.th { v => v.text("Error") }
+                } }
+                v.tbody { v => v.id("mon-rows") }
+            }
+            v.h3 { v => v.text("Recent Alert Events") }
+            v.table { v =>
+                v.thead { v => v.tr { v =>
+                    v.th { v => v.text("Time") }; v.th { v => v.text("Name") }; v.th { v => v.text("State") }; v.th { v => v.text("Summary") }
+                } }
+                v.tbody { v => v.id("alert-rows") }
+            }
+        }
+    }
+
+    let h = web.Head.new("bloodhound — Pure-Blood Observability")
+    h.description = "Self-hosted pure-Blood Datadog-in-a-box: OTLP traces, Prometheus metrics, logs, and alerts."
+    h.theme_color = "#09080b"
+    h.style(UI_CSS)
+    let doc = web.Document.from_view(move h, v)
+    let base_html = doc.render()
+    // Note: blood-web sanitizes inline `onclick` attributes on View; attach listeners cleanly via `/app.js`!
+    base_html.replace("</body>", "<script src=\"/app.js\"></script>\n</body>")
+}
+
+/// Returns the interactive client script served at `GET /app.js` (zero frameworks, ~4 KB).
+pub fn dashboard_js() -> str {
+    let extra = "\n$$('.tab').forEach(b=>b.addEventListener('click',()=>setTab(b.dataset.tab)));['btn-traces','btn-metrics','btn-logs'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('click',refresh);});"
+    "${UI_JS}${extra}"
+}

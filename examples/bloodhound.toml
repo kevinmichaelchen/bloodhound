@@ -1,0 +1,30 @@
+[server]
+listen = "127.0.0.1:4318"
+data_dir = "./bloodhound_data"
+retention_hours = 24
+max_rows_per_table = 50000
+# Optional Bearer token required for POST /v1/{traces,metrics,logs}
+# ingest_token = "change-me"
+# Optional AWS-LC TLS 1.3 + HTTP/2 (h2 ALPN)
+# tls_cert = "/etc/bloodhound/cert.pem"
+# tls_key = "/etc/bloodhound/key.pem"
+
+[[scrape]]
+name = "bloodmist"
+url = "http://127.0.0.1:8080/metrics"
+interval_sec = 15
+
+[[monitors]]
+name = "bloodmist-edge"
+url = "http://127.0.0.1:8080/health"
+interval_sec = 30
+expect_status = 200
+expect_substring = "\"ok\":true"
+
+[[alerts]]
+name = "high-error-rate"
+kind = "error_rate_pct"
+service = "*"
+threshold = 5.0
+for_checks = 2
+# webhook_url = "http://127.0.0.1:9999/webhook"

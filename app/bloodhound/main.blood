@@ -1,0 +1,163 @@
+/// `bloodhound` — Pure-Blood Observability, Tracing, Metrics, Logs & Alerting Server, CLI & TUI.
+namespace bloodhound
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
+    let b = std.bytes.of_str(addr)
+    let col: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else { .None }
+    let .Some(ci) = col else { return .None }
+    let host = std.text.from_utf8_lossy(b[0u64..ci])
+    let ps = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(ps)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if p == 0u64 || p > 65535u64 { return .None }
+    .Some((host, p.to_u16()))
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_ln("bloodhound ${otlp.BLOODHOUND_VERSION} — Pure-Blood Observability, Tracing, Metrics & Alerting")
+    out_ln("Usage:")
+    out_ln("  bloodhound server [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--data ./bloodhound_data]")
+    out_ln("                    [--ingest-token TOK] [--tls-cert cert.pem --tls-key key.pem]")
+    out_ln("                    [--retention-hours 24] [--max-rows 50000] [--webhook-url http://...]")
+    out_ln("  bloodhound query  <overview|traces|metrics|logs|monitors|alerts> [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound --top  [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound --version")
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+} {
+    provide {
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        run_main(std.os.args())
+    }
+}
+
+priv fn run_main(args: Vec<str>) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
+    tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage()
+        return 0u8
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        out_ln("bloodhound ${otlp.BLOODHOUND_VERSION}")
+        return 0u8
+    }
+
+    let sub = args[0]
+    if sub == "--top" || sub == "top" {
+        let target = "127.0.0.1:4318"
+        let i = 1u64
+        while i < args.len() {
+            if (args[i] == "--target" || args[i] == "-t") && i + 1u64 < args.len() {
+                target = args[i + 1u64].clone()
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        let .Some((h, p)) = parse_host_port(target) else {
+            std.sys.Stdio.eprintln("bloodhound --top: invalid target: $target")
+            return 1u8
+        }
+        return run_top_dashboard(h, p)
+    }
+
+    if sub == "query" {
+        let kind = if args.len() >= 2u64 { args[1].clone() } else { "overview" }
+        let target = "127.0.0.1:4318"
+        let i = 2u64
+        while i < args.len() {
+            if (args[i] == "--target" || args[i] == "-t") && i + 1u64 < args.len() {
+                target = args[i + 1u64].clone()
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        let path = "/api/${kind}"
+        let resp = bhserver.http_request("GET", "http://${target}${path}", "")
+        if !resp.ok {
+            std.sys.Stdio.eprintln("bloodhound query failed: ${resp.error} (status=${resp.status})")
+            return 1u8
+        }
+        out_ln(resp.body)
+        return 0u8
+    }
+
+    if sub != "server" {
+        std.sys.Stdio.eprintln("bloodhound: unknown command '$sub'")
+        print_usage()
+        return 1u8
+    }
+
+    let cfg = bhconfig.Config.defaults()
+    let cfg_path = ""
+    let i = 1u64
+    while i < args.len() {
+        if (args[i] == "--config" || args[i] == "-c") && i + 1u64 < args.len() {
+            cfg_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    if !cfg_path.is_empty() {
+        cfg = try { bhconfig.load_file(cfg_path)? } catch {
+            bhconfig.ConfigError { detail } => {
+                std.sys.Stdio.eprintln("bloodhound: failed to load config ${cfg_path}: ${detail}")
+                return 1u8
+            }
+        }
+    }
+
+    let j = 1u64
+    while j < args.len() {
+        let a = args[j]
+        if (a == "--listen" || a == "-l") && j + 1u64 < args.len() {
+            cfg.listen = args[j + 1u64].clone(); j = j + 2u64
+        } else if (a == "--data" || a == "-d") && j + 1u64 < args.len() {
+            cfg.data_dir = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--ingest-token" && j + 1u64 < args.len() {
+            cfg.ingest_token = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--tls-cert" && j + 1u64 < args.len() {
+            cfg.tls_cert = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--tls-key" && j + 1u64 < args.len() {
+            cfg.tls_key = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--webhook-url" && j + 1u64 < args.len() {
+            cfg.webhook_url = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--retention-hours" && j + 1u64 < args.len() {
+            let v = try { std.num.parse_u64(args[j + 1u64])? } catch {
+                std.Malformed { .. } => cfg.retention_hours
+                std.Overflow { .. } => cfg.retention_hours
+            }
+            cfg.retention_hours = v; j = j + 2u64
+        } else if a == "--max-rows" && j + 1u64 < args.len() {
+            let v = try { std.num.parse_u64(args[j + 1u64])? } catch {
+                std.Malformed { .. } => cfg.max_rows_per_table
+                std.Overflow { .. } => cfg.max_rows_per_table
+            }
+            cfg.max_rows_per_table = v; j = j + 2u64
+        } else {
+            j = j + 1u64
+        }
+    }
+
+    bhserver.run(cfg)
+}

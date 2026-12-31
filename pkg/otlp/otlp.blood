@@ -1,0 +1,723 @@
+/// Pure sans-I/O OTLP/HTTP JSON (traces, metrics, logs), Prometheus 0.0.4, and NDJSON parsers.
+namespace otlp
+
+pub const BLOODHOUND_VERSION: str = "0.1.0"
+
+pub struct Span {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: str
+    pub service: str
+    pub name: str
+    pub kind: i64
+    pub start_ns: i64
+    pub end_ns: i64
+    pub duration_us: i64
+    pub status_code: i64
+    pub status_msg: str
+    pub attrs_json: str
+}
+
+pub struct MetricSample {
+    pub ts_ms: i64
+    pub service: str
+    pub name: str
+    pub metric_type: str
+    pub value: f64
+    pub labels_json: str
+}
+
+pub struct LogRecord {
+    pub ts_ms: i64
+    pub service: str
+    pub severity: str
+    pub body: str
+    pub trace_id: str
+    pub span_id: str
+    pub attrs_json: str
+}
+
+/// Escapes a string for safe JSON emission.
+pub fn json_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_i64_any(cur: std.json.Cursor) -> i64 {
+    try {
+        let k = cur.kind()?
+        if k is .Number {
+            cur.as_i64()?
+        } else if k is .Str {
+            let s = cur.as_str()?
+            std.num.parse_i64(s) catch {
+                std.Malformed { .. } => 0i64
+                std.Overflow { .. } => 0i64
+            }
+        } else {
+            0i64
+        }
+    } catch {
+        std.json.Bad { .. } => 0i64
+    }
+}
+
+priv fn parse_f64_any(cur: std.json.Cursor) -> f64 {
+    try {
+        let k = cur.kind()?
+        if k is .Number {
+            cur.as_f64()?
+        } else if k is .Str {
+            let s = cur.as_str()?
+            std.num.parse_f64(s) catch {
+                std.Malformed { .. } => 0.0
+            }
+        } else {
+            0.0
+        }
+    } catch {
+        std.json.Bad { .. } => 0.0
+    }
+}
+
+/// Extracts a scalar string representation from an OTLP AnyValue object (`{"stringValue": ...}`).
+priv fn extract_any_value(mut cur: std.json.Cursor) -> Option<str> {
+    try {
+        let k = cur.kind()?
+        if k is .Str { return .Some(cur.as_str()?) }
+        if k is .Number { return .Some("${cur.as_f64()?}") }
+        if k is .Bool { return .Some(if cur.as_bool()? { "true" } else { "false" }) }
+        if !(k is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            let fk = std.text.from_utf8_lossy(f.key_raw)
+            let fv = f.value
+            if fk == "stringValue" {
+                if fv.kind()? is .Str { return .Some(fv.as_str()?) }
+            } else if fk == "intValue" {
+                return .Some("${parse_i64_any(fv)}")
+            } else if fk == "doubleValue" {
+                return .Some("${parse_f64_any(fv)}")
+            } else if fk == "boolValue" {
+                if fv.kind()? is .Bool {
+                    return .Some(if fv.as_bool()? { "true" } else { "false" })
+                }
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Parses an OTLP KeyValue array (`[{"key":"...", "value":{"stringValue":"..."}}]`)
+/// returning `(service_name_if_present, flat_json_object)`.
+priv fn parse_otlp_attrs(mut cur: std.json.Cursor) -> (str, str) {
+    let svc = ""
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8) // '{'
+    let first = true
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return ("", "{}") }
+        while cur.next_elem()? is .Some(el) {
+            let el_c = el
+            if !(el_c.kind()? is .Object) { continue }
+            let k = ""
+            let v = ""
+            while el_c.next_field()? is .Some(f) {
+                let fk = std.text.from_utf8_lossy(f.key_raw)
+                let fv = f.value
+                if fk == "key" && (fv.kind()? is .Str) {
+                    k = fv.as_str()?
+                } else if fk == "value" {
+                    v = extract_any_value(mut fv) ?? ""
+                }
+            }
+            if !k.is_empty() {
+                if k == "service.name" && !v.is_empty() {
+                    svc = v.clone()
+                }
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_byte(34u8)
+                out.push_str(json_escape(k))
+                out.push_str("\":\"")
+                out.push_str(json_escape(v))
+                out.push_byte(34u8)
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out.push_byte(125u8) // '}'
+    (svc, std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn parse_resource_service(mut cur: std.json.Cursor) -> Option<str> {
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        while cur.next_field()? is .Some(f) {
+            let fk = std.text.from_utf8_lossy(f.key_raw)
+            if fk == "attributes" {
+                let fv = f.value
+                let (svc, _j) = parse_otlp_attrs(mut fv)
+                if !svc.is_empty() { return .Some(svc) }
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_one_span(mut cur: std.json.Cursor, service: str) -> Option<Span> {
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        let trace_id = ""
+        let span_id = ""
+        let parent_span_id = ""
+        let name = ""
+        let kind = 0i64
+        let start_ns = 0i64
+        let end_ns = 0i64
+        let status_code = 0i64
+        let status_msg = ""
+        let attrs_json = "{}"
+        while cur.next_field()? is .Some(f) {
+            let fk = std.text.from_utf8_lossy(f.key_raw)
+            let fv = f.value
+            if fk == "traceId" && (fv.kind()? is .Str) {
+                trace_id = fv.as_str()?
+            } else if fk == "spanId" && (fv.kind()? is .Str) {
+                span_id = fv.as_str()?
+            } else if fk == "parentSpanId" && (fv.kind()? is .Str) {
+                parent_span_id = fv.as_str()?
+            } else if fk == "name" && (fv.kind()? is .Str) {
+                name = fv.as_str()?
+            } else if fk == "kind" {
+                kind = parse_i64_any(fv)
+            } else if fk == "startTimeUnixNano" {
+                start_ns = parse_i64_any(fv)
+            } else if fk == "endTimeUnixNano" {
+                end_ns = parse_i64_any(fv)
+            } else if fk == "attributes" {
+                let (_s, aj) = parse_otlp_attrs(mut fv)
+                attrs_json = aj
+            } else if fk == "status" && (fv.kind()? is .Object) {
+                while fv.next_field()? is .Some(sf) {
+                    let sfk = std.text.from_utf8_lossy(sf.key_raw)
+                    let sfv = sf.value
+                    if sfk == "code" {
+                        if sfv.kind()? is .Str {
+                            let cs = sfv.as_str()?
+                            if cs == "STATUS_CODE_ERROR" || cs == "ERROR" { status_code = 2i64 }
+                            else if cs == "STATUS_CODE_OK" || cs == "OK" { status_code = 1i64 }
+                        } else {
+                            status_code = parse_i64_any(sfv)
+                        }
+                    } else if sfk == "message" && (sfv.kind()? is .Str) {
+                        status_msg = sfv.as_str()?
+                    }
+                }
+            }
+        }
+        if trace_id.is_empty() || span_id.is_empty() { return .None }
+        let dur_ns = if end_ns > start_ns { end_ns - start_ns } else { 0i64 }
+        let dur_us = dur_ns / 1000i64
+        .Some(Span {
+            trace_id,
+            span_id,
+            parent_span_id,
+            service: if service.is_empty() { "unknown" } else { service.clone() },
+            name: if name.is_empty() { "span" } else { name },
+            kind,
+            start_ns,
+            end_ns,
+            duration_us: dur_us,
+            status_code,
+            status_msg,
+            attrs_json,
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Parses an OTLP/HTTP JSON `ExportTraceServiceRequest` (`POST /v1/traces`).
+pub fn parse_otlp_traces(body: [u8]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let cur = std.json.Cursor.new(body)
+    let _ok: bool = try {
+        if !(cur.kind()? is .Object) { return out }
+        while cur.next_field()? is .Some(f) {
+            let fk = std.text.from_utf8_lossy(f.key_raw)
+            let fv = f.value
+            if fk != "resourceSpans" || !(fv.kind()? is .Array) { continue }
+            while fv.next_elem()? is .Some(rs) {
+                let rs_c = rs
+                if !(rs_c.kind()? is .Object) { continue }
+                let svc = "unknown"
+                let scope_spans_cursors: Vec<std.json.Cursor> = []
+                while rs_c.next_field()? is .Some(rsf) {
+                    let rsk = std.text.from_utf8_lossy(rsf.key_raw)
+                    let rsv = rsf.value
+                    if rsk == "resource" {
+                        if parse_resource_service(mut rsv) is .Some(s) { svc = s }
+                    } else if rsk == "scopeSpans" || rsk == "instrumentationLibrarySpans" {
+                        scope_spans_cursors.push(rsv)
+                    }
+                }
+                for si in 0u64..scope_spans_cursors.len() {
+                    let ss_arr = scope_spans_cursors[si]
+                    if !(ss_arr.kind()? is .Array) { continue }
+                    while ss_arr.next_elem()? is .Some(ss) {
+                        let ss_c = ss
+                        if !(ss_c.kind()? is .Object) { continue }
+                        while ss_c.next_field()? is .Some(ssf) {
+                            let ssk = std.text.from_utf8_lossy(ssf.key_raw)
+                            let ssv = ssf.value
+                            if ssk != "spans" || !(ssv.kind()? is .Array) { continue }
+                            while ssv.next_elem()? is .Some(sp) {
+                                let sp_c = sp
+                                match parse_one_span(mut sp_c, svc) {
+                                    .Some(parsed) => out.push(parsed)
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+priv fn parse_metric_datapoints(
+    mut cur: std.json.Cursor,
+    service: str,
+    metric_name: str,
+    metric_type: str,
+    now_ms: i64,
+    mut out: Vec<MetricSample>,
+) {
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return }
+        while cur.next_elem()? is .Some(dp) {
+            let dp_c = dp
+            if !(dp_c.kind()? is .Object) { continue }
+            let ts_ms = now_ms
+            let val = 0.0
+            let has_val = false
+            let labels = "{}"
+            while dp_c.next_field()? is .Some(f) {
+                let fk = std.text.from_utf8_lossy(f.key_raw)
+                let fv = f.value
+                if fk == "timeUnixNano" {
+                    let ns = parse_i64_any(fv)
+                    if ns > 0i64 { ts_ms = ns / 1_000_000i64 }
+                } else if fk == "asDouble" || fk == "asInt" || fk == "sum" {
+                    val = parse_f64_any(fv)
+                    has_val = true
+                } else if fk == "count" && !has_val {
+                    val = parse_f64_any(fv)
+                    has_val = true
+                } else if fk == "attributes" {
+                    let (_s, aj) = parse_otlp_attrs(mut fv)
+                    labels = aj
+                }
+            }
+            if has_val {
+                out.push(MetricSample {
+                    ts_ms,
+                    service: service.clone(),
+                    name: metric_name.clone(),
+                    metric_type: metric_type.clone(),
+                    value: val,
+                    labels_json: labels,
+                })
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Parses an OTLP/HTTP JSON `ExportMetricsServiceRequest` (`POST /v1/metrics`).
+pub fn parse_otlp_metrics(body: [u8], now_ms: i64) -> Vec<MetricSample> {
+    let out: Vec<MetricSample> = []
+    let cur = std.json.Cursor.new(body)
+    let _ok: bool = try {
+        if !(cur.kind()? is .Object) { return out }
+        while cur.next_field()? is .Some(f) {
+            let fk = std.text.from_utf8_lossy(f.key_raw)
+            let fv = f.value
+            if fk != "resourceMetrics" || !(fv.kind()? is .Array) { continue }
+            while fv.next_elem()? is .Some(rm) {
+                let rm_c = rm
+                if !(rm_c.kind()? is .Object) { continue }
+                let svc = "unknown"
+                let sm_cursors: Vec<std.json.Cursor> = []
+                while rm_c.next_field()? is .Some(rmf) {
+                    let rmk = std.text.from_utf8_lossy(rmf.key_raw)
+                    let rmv = rmf.value
+                    if rmk == "resource" {
+                        if parse_resource_service(mut rmv) is .Some(s) { svc = s }
+                    } else if rmk == "scopeMetrics" {
+                        sm_cursors.push(rmv)
+                    }
+                }
+                for si in 0u64..sm_cursors.len() {
+                    let sm_arr = sm_cursors[si]
+                    if !(sm_arr.kind()? is .Array) { continue }
+                    while sm_arr.next_elem()? is .Some(sm) {
+                        let sm_c = sm
+                        if !(sm_c.kind()? is .Object) { continue }
+                        while sm_c.next_field()? is .Some(smf) {
+                            let smk = std.text.from_utf8_lossy(smf.key_raw)
+                            let smv = smf.value
+                            if smk != "metrics" || !(smv.kind()? is .Array) { continue }
+                            while smv.next_elem()? is .Some(m) {
+                                let m_c = m
+                                if !(m_c.kind()? is .Object) { continue }
+                                let mname = ""
+                                let mtype = "gauge"
+                                let pending: Vec<MetricSample> = []
+                                while m_c.next_field()? is .Some(mf) {
+                                    let mk = std.text.from_utf8_lossy(mf.key_raw)
+                                    let mv = mf.value
+                                    if mk == "name" && (mv.kind()? is .Str) {
+                                        mname = mv.as_str()?
+                                    } else if mk == "gauge" || mk == "sum" || mk == "histogram" {
+                                        mtype = if mk == "sum" { "counter" } else { mk }
+                                        if mv.kind()? is .Object {
+                                            while mv.next_field()? is .Some(df) {
+                                                if std.text.from_utf8_lossy(df.key_raw) == "dataPoints" {
+                                                    let dc_m = df.value
+                                                    parse_metric_datapoints(mut dc_m, svc, "", mtype, now_ms, mut pending)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !mname.is_empty() {
+                                    for pi in 0u64..pending.len() {
+                                        let s = pending[pi]
+                                        out.push(MetricSample {
+                                            ts_ms: s.ts_ms,
+                                            service: s.service.clone(),
+                                            name: mname.clone(),
+                                            metric_type: mtype.clone(),
+                                            value: s.value,
+                                            labels_json: s.labels_json.clone(),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+/// Parses an OTLP/HTTP JSON `ExportLogsServiceRequest` OR flat JSON/NDJSON log lines (`POST /v1/logs`).
+pub fn parse_otlp_logs(body: [u8], now_ms: i64) -> Vec<LogRecord> {
+    let out: Vec<LogRecord> = []
+    let cur = std.json.Cursor.new(body)
+    let is_otlp = false
+    let _ok: bool = try {
+        if !(cur.kind()? is .Object) { return out }
+        while cur.next_field()? is .Some(f) {
+            let fk = std.text.from_utf8_lossy(f.key_raw)
+            let fv = f.value
+            if fk != "resourceLogs" || !(fv.kind()? is .Array) { continue }
+            is_otlp = true
+            while fv.next_elem()? is .Some(rl) {
+                let rl_c = rl
+                if !(rl_c.kind()? is .Object) { continue }
+                let svc = "unknown"
+                let sl_cursors: Vec<std.json.Cursor> = []
+                while rl_c.next_field()? is .Some(rlf) {
+                    let rlk = std.text.from_utf8_lossy(rlf.key_raw)
+                    let rlv = rlf.value
+                    if rlk == "resource" {
+                        if parse_resource_service(mut rlv) is .Some(s) { svc = s }
+                    } else if rlk == "scopeLogs" {
+                        sl_cursors.push(rlv)
+                    }
+                }
+                for si in 0u64..sl_cursors.len() {
+                    let sl_arr = sl_cursors[si]
+                    if !(sl_arr.kind()? is .Array) { continue }
+                    while sl_arr.next_elem()? is .Some(sl) {
+                        let sl_c = sl
+                        if !(sl_c.kind()? is .Object) { continue }
+                        while sl_c.next_field()? is .Some(slf) {
+                            let slk = std.text.from_utf8_lossy(slf.key_raw)
+                            let slv = slf.value
+                            if slk != "logRecords" || !(slv.kind()? is .Array) { continue }
+                            while slv.next_elem()? is .Some(lr) {
+                                let lr_c = lr
+                                if !(lr_c.kind()? is .Object) { continue }
+                                let ts_ms = now_ms
+                                let sev = "INFO"
+                                let msg = ""
+                                let tid = ""
+                                let sid = ""
+                                let aj = "{}"
+                                while lr_c.next_field()? is .Some(lf) {
+                                    let lfk = std.text.from_utf8_lossy(lf.key_raw)
+                                    let lfv = lf.value
+                                    if lfk == "timeUnixNano" {
+                                        let ns = parse_i64_any(lfv)
+                                        if ns > 0i64 { ts_ms = ns / 1_000_000i64 }
+                                    } else if lfk == "severityText" && (lfv.kind()? is .Str) {
+                                        sev = lfv.as_str()?
+                                    } else if lfk == "body" {
+                                        msg = extract_any_value(mut lfv) ?? ""
+                                    } else if lfk == "traceId" && (lfv.kind()? is .Str) {
+                                        tid = lfv.as_str()?
+                                    } else if lfk == "spanId" && (lfv.kind()? is .Str) {
+                                        sid = lfv.as_str()?
+                                    } else if lfk == "attributes" {
+                                        let (_s, a) = parse_otlp_attrs(mut lfv)
+                                        aj = a
+                                    }
+                                }
+                                if !msg.is_empty() {
+                                    out.push(LogRecord {
+                                        ts_ms,
+                                        service: svc.clone(),
+                                        severity: if sev.is_empty() { "INFO" } else { sev },
+                                        body: msg,
+                                        trace_id: tid,
+                                        span_id: sid,
+                                        attrs_json: aj,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if is_otlp { return out }
+
+    // Fallback: NDJSON / flat structured JSON logs (`{"service":"...","level":"...","msg":"...","trace_id":"..."}`)
+    let text = std.text.from_utf8_lossy(body)
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let lc = std.json.Cursor.new(std.bytes.of_str(line))
+        let _lok: bool = try {
+            if !(lc.kind()? is .Object) { continue }
+            let svc = "app"
+            let sev = "INFO"
+            let msg = ""
+            let tid = ""
+            let sid = ""
+            let ts_ms = now_ms
+            while lc.next_field()? is .Some(f) {
+                let fk = std.text.from_utf8_lossy(f.key_raw)
+                if (fk == "service" || fk == "app") && (f.value.kind()? is .Str) {
+                    svc = f.value.as_str()?
+                } else if (fk == "level" || fk == "severity") && (f.value.kind()? is .Str) {
+                    sev = f.value.as_str()?
+                } else if (fk == "msg" || fk == "message" || fk == "body") && (f.value.kind()? is .Str) {
+                    msg = f.value.as_str()?
+                } else if (fk == "trace_id" || fk == "traceId") && (f.value.kind()? is .Str) {
+                    tid = f.value.as_str()?
+                } else if (fk == "span_id" || fk == "spanId") && (f.value.kind()? is .Str) {
+                    sid = f.value.as_str()?
+                } else if fk == "ts_ms" {
+                    let t = parse_i64_any(f.value)
+                    if t > 0i64 { ts_ms = t }
+                }
+            }
+            if !msg.is_empty() {
+                out.push(LogRecord {
+                    ts_ms,
+                    service: svc,
+                    severity: sev,
+                    body: msg,
+                    trace_id: tid,
+                    span_id: sid,
+                    attrs_json: "{}",
+                })
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+    }
+    out
+}
+
+/// Parses Prometheus 0.0.4 text exposition lines into `MetricSample` records.
+pub fn parse_prometheus_text(text: str, service: str, now_ms: i64) -> Vec<MetricSample> {
+    let out: Vec<MetricSample> = []
+    let last_type_name = ""
+    let last_type_val = "gauge"
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        if line.starts_with("# TYPE ") {
+            let rest = line[7u64..line.len()].trim()
+            let parts = rest.split(" ")
+            if parts.len() >= 2u64 {
+                last_type_name = parts[0].trim().clone()
+                last_type_val = parts[1].trim().clone()
+            }
+            continue
+        }
+        if line.starts_with("#") { continue }
+
+        // Split metric[labels] and numeric value
+        let lb = std.bytes.of_str(line)
+        let in_brace = false
+        let split_at: Option<u64> = for idx in 0u64..lb.len() {
+            let c = lb[idx]
+            if c == 123u8 { in_brace = true }
+            else if c == 125u8 { in_brace = false }
+            else if !in_brace && (c == 32u8 || c == 9u8) { break .Some(idx) }
+        } else {
+            .None
+        }
+        let .Some(sp) = split_at else { continue }
+        let lhs = std.text.from_utf8_lossy(lb[0u64..sp]).trim()
+        let rhs = std.text.from_utf8_lossy(lb[(sp + 1u64)..lb.len()]).trim()
+        let val_token = rhs.split(" ")[0].trim()
+        let val_opt: Option<f64> = try { .Some(std.num.parse_f64(val_token)?) } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(val) = val_opt else { continue }
+
+        let mname = lhs.clone()
+        let labels_json = "{}"
+        let lhs_b = std.bytes.of_str(lhs)
+        let brace_pos: Option<u64> = for idx in 0u64..lhs_b.len() {
+            if lhs_b[idx] == 123u8 { break .Some(idx) }
+        } else {
+            .None
+        }
+        match brace_pos {
+            .Some(bp) => {
+                mname = std.text.from_utf8_lossy(lhs_b[0u64..bp]).trim()
+                if lhs_b.len() > bp + 1u64 && lhs_b[lhs_b.len() - 1u64] == 125u8 {
+                    let raw_lbl = std.text.from_utf8_lossy(lhs_b[(bp + 1u64)..(lhs_b.len() - 1u64)])
+                    labels_json = prom_labels_to_json(raw_lbl)
+                }
+            }
+            .None => {}
+        }
+        if mname.is_empty() { continue }
+        let mtype = if mname == last_type_name { last_type_val.clone() } else { "gauge" }
+        out.push(MetricSample {
+            ts_ms: now_ms,
+            service: service.clone(),
+            name: mname,
+            metric_type: mtype,
+            value: val,
+            labels_json,
+        })
+    }
+    out
+}
+
+priv fn prom_labels_to_json(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    let pairs = raw.split(",")
+    for i in 0u64..pairs.len() {
+        let p = pairs[i].trim()
+        if p.is_empty() { continue }
+        let pb = std.bytes.of_str(p)
+        let eq: Option<u64> = for j in 0u64..pb.len() {
+            if pb[j] == 61u8 { break .Some(j) }
+        } else { .None }
+        let .Some(ep) = eq else { continue }
+        let k = std.text.from_utf8_lossy(pb[0u64..ep]).trim()
+        let v = std.text.from_utf8_lossy(pb[(ep + 1u64)..pb.len()]).trim()
+        let vb = std.bytes.of_str(v)
+        if vb.len() >= 2u64 && vb[0] == 34u8 && vb[vb.len() - 1u64] == 34u8 {
+            v = std.text.from_utf8_lossy(vb[1u64..(vb.len() - 1u64)])
+        }
+        if !k.is_empty() {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_byte(34u8)
+            out.push_str(json_escape(k))
+            out.push_str("\":\"")
+            out.push_str(json_escape(v))
+            out.push_byte(34u8)
+        }
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "parse_otlp_traces extracts bloodmist span" {
+    let payload = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"bloodmist-edge\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"1122334455667788\",\"parentSpanId\":\"b7ad6b7169203331\",\"name\":\"GET /edge/ping\",\"kind\":2,\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000000002500000\",\"status\":{\"code\":1},\"attributes\":[{\"key\":\"bloodmist.layer\",\"value\":{\"stringValue\":\"petard\"}}]}]}]}]}"
+    let spans = parse_otlp_traces(std.bytes.of_str(payload))
+    assert spans.len() == 1u64
+    assert spans[0].service == "bloodmist-edge"
+    assert spans[0].trace_id == "0af7651916cd43dd8448eb211c80319c"
+    assert spans[0].duration_us == 2500i64
+    assert spans[0].status_code == 1i64
+}
+
+test "parse_prometheus_text extracts counters and labels" {
+    let prom = "# HELP bloodmist_vm_runs_total Total runs\n# TYPE bloodmist_vm_runs_total counter\nbloodmist_vm_runs_total{app=\"api_counter\"} 42\nbloodbal_active_conns 7\n"
+    let samples = parse_prometheus_text(prom, "bloodmist", 1700000000000i64)
+    assert samples.len() == 2u64
+    assert samples[0].name == "bloodmist_vm_runs_total"
+    assert samples[0].metric_type == "counter"
+    assert samples[0].value == 42.0
+    assert samples[1].name == "bloodbal_active_conns"
+    assert samples[1].value == 7.0
+}
+
+test "parse_otlp_logs handles both OTLP and NDJSON" {
+    let ndjson = "{\"service\":\"bloodbal\",\"level\":\"ERROR\",\"msg\":\"upstream timeout\",\"trace_id\":\"abcd1234\"}\n"
+    let logs = parse_otlp_logs(std.bytes.of_str(ndjson), 1700000000000i64)
+    assert logs.len() == 1u64
+    assert logs[0].service == "bloodbal"
+    assert logs[0].severity == "ERROR"
+    assert logs[0].trace_id == "abcd1234"
+}

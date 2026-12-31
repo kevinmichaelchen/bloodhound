@@ -1,0 +1,9 @@
+/// Pure sans-I/O alerting & synthetic monitor state machine with transition deduplication.
+Package {
+    name: "alert"
+    version: "0.1.0"
+    src: "."
+    deps: []
+    caps: []
+    test_caps: []
+}

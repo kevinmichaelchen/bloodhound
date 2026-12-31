@@ -1,0 +1,133 @@
+/// Minimal HTTP/1.1 client helper for Prometheus scraping, synthetic health checks, and alert webhooks.
+namespace bhserver
+
+pub struct SimpleHttpResp {
+    pub ok: bool
+    pub status: i64
+    pub body: str
+    pub error: str
+}
+
+priv fn parse_http_url(url: str) -> Option<(str, u16, str)> {
+    let rest = if url.starts_with("http://") {
+        url[7u64..url.len()].clone()
+    } else {
+        return .None
+    }
+    let rb = std.bytes.of_str(rest)
+    let slash: u64 = for i in 0u64..rb.len() {
+        if rb[i] == 47u8 { break i }
+    } else {
+        rb.len()
+    }
+    let hostport = std.text.from_utf8_lossy(rb[0u64..slash])
+    let path = if slash < rb.len() { std.text.from_utf8_lossy(rb[slash..rb.len()]) } else { "/" }
+    let hb = std.bytes.of_str(hostport)
+    let col: Option<u64> = for i in 0u64..hb.len() {
+        if hb[i] == 58u8 { break .Some(i) }
+    } else { .None }
+    match col {
+        .Some(ci) => {
+            let host = std.text.from_utf8_lossy(hb[0u64..ci])
+            let pstr = std.text.from_utf8_lossy(hb[(ci + 1u64)..hb.len()])
+            let p = try { std.num.parse_u64(pstr)? } catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            if p == 0u64 || p > 65535u64 { return .None }
+            .Some((host, p.to_u16(), path))
+        }
+        .None => .Some((hostport, 80u16, path))
+    }
+}
+
+priv fn parse_socket_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let h = if host == "localhost" { "127.0.0.1" } else { host }
+    try { .Some(std.sys.SocketAddr.parse_ip(h, port)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Performs a bounded HTTP/1.1 `GET` or `POST` request to an IPv4/localhost URL.
+pub fn http_request(method: str, url: str, body: str) -> SimpleHttpResp needs { std.sys.Net } {
+    let parsed = parse_http_url(url)
+    let .Some((host, port, path)) = parsed else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "unsupported URL (expected http://host[:port]/path)" }
+    }
+    let .Some(addr) = parse_socket_addr(host, port) else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "non-IP host not supported in minimal scraper: $host" }
+    }
+    let sock_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?)
+    } catch { e => .Err(e) }
+    let sock = match move sock_res {
+        .Ok(fd) => move fd
+        .Err(_) => return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "connect failed" }
+    }
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nUser-Agent: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: close\r\n")
+    if !body.is_empty() {
+        let bb = std.bytes.of_str(body)
+        req.push_str("Content-Type: application/json\r\nContent-Length: ${bb.len()}\r\n\r\n")
+        req.push_bytes(bb)
+    } else {
+        req.push_str("\r\n")
+    }
+
+    let sent = try {
+        let off = 0u64
+        while off < req.len() {
+            let n = std.sys.Net.send_from(sock, req, off)?
+            if n == 0u64 { break }
+            off = off + n
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+
+    if !sent {
+        std.sys.Net.close_quiet(move sock)
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "write failed" }
+    }
+
+    let rx = std.bytes.Bytes.new()
+    let max_bytes = 524_288u64
+    let done = false
+    while !done && rx.len() < max_bytes {
+        let n_opt: Option<u64> = try { .Some(std.sys.Net.recv_upto(sock, mut rx, 4096u64)?) } catch { std.sys.IoError { .. } => .None }
+        match n_opt {
+            .Some(n) if n > 0u64 => {}
+            _ => done = true
+        }
+    }
+    std.sys.Net.close_quiet(move sock)
+
+    let raw = rx.view_of()
+    let .Some(hend) = find_header_end(raw) else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "malformed HTTP response" }
+    }
+    let head = std.text.from_utf8_lossy(raw[0u64..hend])
+    let first_line = head.split("\r\n")[0]
+    let fparts = first_line.split(" ")
+    if fparts.len() < 2u64 {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "missing status code" }
+    }
+    let code = try { std.num.parse_i64(fparts[1])? } catch {
+        std.Malformed { .. } => 0i64
+        std.Overflow { .. } => 0i64
+    }
+    let rbody = if hend + 4u64 < raw.len() {
+        std.text.from_utf8_lossy(raw[(hend + 4u64)..raw.len()])
+    } else {
+        ""
+    }
+    SimpleHttpResp { ok: code >= 200i64 && code < 400i64, status: code, body: rbody, error: "" }
+}
