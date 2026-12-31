@@ -40,6 +40,10 @@
 - [x] **Two-layer public read-only hardening (`--ingest-listen` + `--readonly-ui`):** Separates the public read-only UI/query listener (`--listen`, strictly `403` on all writes, hides Federation tab, shows `READ-ONLY UI` + `REDACTED` badges) from a dedicated internal loopback-only OTLP ingest listener (`--ingest-listen`, exposes ONLY OTLP HTTP/gRPC ingest + `/health`)
 - [x] **17-part E2E probe suite (`tools/bloodhound_probe.py`):** Added Probe 17 verifying 403 public write rejection, 404 UI rejection on `--ingest-listen`, and full scrubbing of IPs, Unix sockets, Bearer tokens, and query strings
 
+## v0.1.7 — Non-Blocking Outbound Send & Multi-Read Socket Drain ✅ (Current)
+- [x] **Non-blocking bounded `Poll` writes (`pkg/server/http_client.blood`, `pkg/server/server.blood`):** Switched outbound HTTP exchanges (including multi-MB `b4` cold archive snapshot PUTs and synthetic/scrape `start_outbound_http`) to non-blocking `set_nonblocking(sock, true)` *before* `send_from` with a bounded `Poll` `Writable`+`Readable` deadline — eliminating A→B→A mutual deadlocks with monitored/OTLP-exporting `b4` gateways
+- [x] **Bounded multi-chunk client `Readable` drain (`pkg/server/server.blood`):** Drains up to 256 KiB per `Poll` wakeup until `WouldBlock`/EOF so large batched OTLP JSON/Protobuf payloads are never left partially buffered on edge-triggered pollers
+
 ## Next Up (Prioritized Backlog)
 - [ ] **1. Rich trace/log search & generalized metric/P99 alerting:** Filter traces by `service`, `status=error`, `min_duration_ms`, and attributes; alert on any scraped metric or P99 threshold with Slack/Discord/email webhook templates
 - [ ] **2. Built-in host/process metrics (`--host-metrics`):** Collect CPU, RAM, load, disk, and open FDs from `/proc` (Linux) and `sysctl` (macOS) without running `node_exporter`

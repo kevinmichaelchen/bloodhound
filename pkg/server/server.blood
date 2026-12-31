@@ -621,7 +621,7 @@ priv fn start_outbound_http(
     now_ms: i64,
     mut poller: std.sys.Poller,
     mut out_jobs: Vec<OutboundJob>,
-) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll } {
     let free_i: Option<u64> = for i in 0u64..MAX_OUTBOUND {
         if !out_jobs[i].active { break .Some(i) }
     } else { .None }
@@ -635,23 +635,14 @@ priv fn start_outbound_http(
         .Ok(fd) => move fd
         .Err(_) => return .Some("connect failed")
     }
-    let req = std.bytes.Bytes.new()
-    req.push_str("GET ${u.path} HTTP/1.1\r\nHost: ${u.host}:${u.port}\r\nUser-Agent: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: close\r\n\r\n")
-    let sent = try {
-        let off = 0u64
-        while off < req.len() {
-            let n = std.sys.Net.send_from(sock, req, off)?
-            if n == 0u64 { break }
-            off = off + n
-        }
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !sent {
-        std.sys.Net.close_quiet(move sock)
-        return .Some("write failed")
-    }
     let _nb = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { std.sys.IoError { .. } => false }
     let rfd = std.os.into_raw(move sock)
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET ${u.path} HTTP/1.1\r\nHost: ${u.host}:${u.port}\r\nUser-Agent: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: close\r\n\r\n")
+    if !write_all_fd(rfd, req.view_of()) {
+        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+        return .Some("write failed")
+    }
     let reg_ok = try {
         std.sys.Poll.register(mut poller, rfd, std.sys.Token { raw: TOKEN_OUTBOUND_BASE + oi }, std.sys.Interest.of(.Readable))?
         true
@@ -1323,12 +1314,21 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                 let idx = tok - TOKEN_CLIENT_BASE
                 if idx >= MAX_CLIENTS || !slots[idx].alive { continue }
                 let close_me = false
-                let fd = std.os.from_raw(slots[idx].raw_fd)
                 let rd_chunk = std.bytes.Bytes.new()
-                let rd_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut rd_chunk, 8192u64)?) } catch { e => .Err(e) }
-                let _ = std.os.into_raw(move fd)
-                match rd_res {
-                    .Ok(n) if n > 0u64 => {
+                let rd_eof = false
+                let rd_rounds = 0u32
+                while rd_rounds < 16u32 && rd_chunk.len() < 262_144u64 {
+                    rd_rounds = rd_rounds + 1u32
+                    let fd = std.os.from_raw(slots[idx].raw_fd)
+                    let rd_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut rd_chunk, 16_384u64)?) } catch { e => .Err(e) }
+                    let _ = std.os.into_raw(move fd)
+                    match rd_res {
+                        .Ok(n) if n > 0u64 => {}
+                        .Ok(_) => { rd_eof = true; break }
+                        .Err(_) => break
+                    }
+                }
+                if !rd_chunk.is_empty() {
                         slots[idx].last_active_ms = now_ms
                         if slots[idx].is_tls {
                             slots[idx].wire_rx.push_bytes(rd_chunk.view_of())
@@ -1485,9 +1485,8 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                         } else {
                             slots[idx].rx.push_bytes(rd_chunk.view_of())
                         }
-                    }
-                    .Ok(_) => close_me = true
-                    .Err(_) => {}
+                } else if rd_eof {
+                    close_me = true
                 }
 
                 // Detect h2c prior-knowledge preface on cleartext connections
