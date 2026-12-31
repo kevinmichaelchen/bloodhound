@@ -625,7 +625,7 @@ pub fn Store.query_traces_json(mut s: Store, service_filter: str, limit: u64) ->
 }
 
 /// Returns all spans for a single `trace_id` ordered chronologically for the Waterfall viewer.
-pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str) -> str needs { std.sys.Fs } {
+pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str, redact: bool) -> str needs { std.sys.Fs } {
     let p: Vec<bsqlite.OwnedVal> = [txt(trace_id)]
     let out = std.bytes.Bytes.new()
     out.push_str("{\"trace_id\":\"")
@@ -641,7 +641,10 @@ pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str) -> str needs {
             if row.vals.len() < 12u64 { continue }
             if i > 0u64 { out.push_byte(44u8) }
             let aj = val_str(row.vals[10])
-            let safe_aj = if aj.starts_with("{") { aj } else { "{}" }
+            let raw_aj = if aj.starts_with("{") { aj } else { "{}" }
+            let safe_aj = if redact { otlp.redact_json_object(raw_aj) } else { raw_aj }
+            let sm = val_str(row.vals[9])
+            let safe_sm = if redact { otlp.redact_text(sm) } else { sm }
             out.push_str("{\"span_id\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[0])))
             out.push_str("\",\"parent_span_id\":\"")
@@ -651,7 +654,7 @@ pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str) -> str needs {
             out.push_str("\",\"name\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[3])))
             out.push_str("\",\"kind\":${val_i64(row.vals[4])},\"start_ns\":${val_i64(row.vals[5])},\"end_ns\":${val_i64(row.vals[6])},\"duration_us\":${val_i64(row.vals[7])},\"status_code\":${val_i64(row.vals[8])},\"status_msg\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[9])))
+            out.push_str(otlp.json_escape(safe_sm))
             out.push_str("\",\"attributes\":")
             out.push_str(safe_aj)
             out.push_str(",\"ts_ms\":${val_i64(row.vals[11])}}")
@@ -663,7 +666,7 @@ pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str) -> str needs {
 }
 
 /// Returns recent metric samples JSON (filterable by service and/or metric name).
-pub fn Store.query_metrics_json(mut s: Store, service_filter: str, name_filter: str, limit: u64) -> str needs { std.sys.Fs } {
+pub fn Store.query_metrics_json(mut s: Store, service_filter: str, name_filter: str, limit: u64, redact: bool) -> str needs { std.sys.Fs } {
     let lim = if limit == 0u64 || limit > 500u64 { 100u64 } else { limit }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"metrics\":[")
@@ -692,7 +695,8 @@ pub fn Store.query_metrics_json(mut s: Store, service_filter: str, name_filter: 
             if row.vals.len() < 6u64 { continue }
             if i > 0u64 { out.push_byte(44u8) }
             let lj = val_str(row.vals[5])
-            let safe_lj = if lj.starts_with("{") { lj } else { "{}" }
+            let raw_lj = if lj.starts_with("{") { lj } else { "{}" }
+            let safe_lj = if redact { otlp.redact_json_object(raw_lj) } else { raw_lj }
             out.push_str("{\"ts_ms\":${val_i64(row.vals[0])},\"service\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[1])))
             out.push_str("\",\"name\":\"")
@@ -710,7 +714,7 @@ pub fn Store.query_metrics_json(mut s: Store, service_filter: str, name_filter: 
 }
 
 /// Returns recent logs JSON (filterable by service, trace_id, and `since_id` for SSE tailing).
-pub fn Store.query_logs_json(mut s: Store, service_filter: str, trace_filter: str, since_id: i64, limit: u64) -> (str, i64) needs { std.sys.Fs } {
+pub fn Store.query_logs_json(mut s: Store, service_filter: str, trace_filter: str, since_id: i64, limit: u64, redact: bool) -> (str, i64) needs { std.sys.Fs } {
     let lim = if limit == 0u64 || limit > 500u64 { 100u64 } else { limit }
     let max_id = since_id
     let out = std.bytes.Bytes.new()
@@ -747,12 +751,14 @@ pub fn Store.query_logs_json(mut s: Store, service_filter: str, trace_filter: st
             let id = val_i64(row.vals[0])
             if id > max_id { max_id = id }
             if i > 0u64 { out.push_byte(44u8) }
+            let raw_body = val_str(row.vals[4])
+            let safe_body = if redact { otlp.redact_text(raw_body) } else { raw_body }
             out.push_str("{\"id\":${id},\"ts_ms\":${val_i64(row.vals[1])},\"service\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[2])))
             out.push_str("\",\"severity\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[3])))
             out.push_str("\",\"body\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[4])))
+            out.push_str(otlp.json_escape(safe_body))
             out.push_str("\",\"trace_id\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[5])))
             out.push_str("\",\"span_id\":\"")
@@ -766,7 +772,7 @@ pub fn Store.query_logs_json(mut s: Store, service_filter: str, trace_filter: st
 }
 
 /// Returns recent alert history JSON.
-pub fn Store.query_alerts_json(mut s: Store, limit: u64) -> str needs { std.sys.Fs } {
+pub fn Store.query_alerts_json(mut s: Store, limit: u64, redact: bool) -> str needs { std.sys.Fs } {
     let lim = if limit == 0u64 || limit > 200u64 { 50u64 } else { limit }
     let p: Vec<bsqlite.OwnedVal> = [.Int(lim.to_i64())]
     let out = std.bytes.Bytes.new()
@@ -780,16 +786,21 @@ pub fn Store.query_alerts_json(mut s: Store, limit: u64) -> str needs { std.sys.
             let row = rs.rows[i]
             if row.vals.len() < 7u64 { continue }
             if i > 0u64 { out.push_byte(44u8) }
+            let aname = val_str(row.vals[2])
+            let raw_sum = val_str(row.vals[5])
+            let raw_det = val_str(row.vals[6])
+            let safe_sum = if redact { otlp.redact_text(raw_sum) } else { raw_sum }
+            let safe_det = if redact { otlp.redact_target_url(aname, raw_det) } else { raw_det }
             out.push_str("{\"id\":${val_i64(row.vals[0])},\"ts_ms\":${val_i64(row.vals[1])},\"name\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[2])))
+            out.push_str(otlp.json_escape(aname))
             out.push_str("\",\"kind\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[3])))
             out.push_str("\",\"state\":\"")
             out.push_str(otlp.json_escape(val_str(row.vals[4])))
             out.push_str("\",\"summary\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[5])))
+            out.push_str(otlp.json_escape(safe_sum))
             out.push_str("\",\"detail\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[6])))
+            out.push_str(otlp.json_escape(safe_det))
             out.push_str("\"}")
         }
         .Ok(true)
@@ -834,7 +845,7 @@ test "store persists spans, metrics, logs, and alerts in bsqlite" {
                 },
             ]
             assert s.insert_spans(spans.view_of(), 1700000000000i64) == 2u64
-            let wf = s.query_trace_detail_json("aaaa1111bbbb2222cccc3333dddd4444")
+            let wf = s.query_trace_detail_json("aaaa1111bbbb2222cccc3333dddd4444", false)
             assert wf.contains("bloodbal")
             assert wf.contains("petard")
             let ov = s.query_overview_json(0i64)

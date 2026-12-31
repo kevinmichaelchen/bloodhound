@@ -24,7 +24,7 @@ priv const UI_JS_PART14: str = "else if(curTab==='logs'&&!sseLive){const tid=qs(
 priv const UI_JS_PART15: str = "qs('#theme-btn').onclick=()=>{const r=document.documentElement;const n=r.dataset.theme==='light'?'dark':'light';r.dataset.theme=n;try{localStorage.setItem('bh-theme',n);}catch{}};try{const t=localStorage.getItem('bh-theme');if(t)document.documentElement.dataset.theme=t;}catch{}qsa('.tab').forEach(b=>b.addEventListener('click',()=>setTab(b.dataset.tab)));qsa('.win-btn').forEach(b=>b.addEventListener('click',()=>setWindow(Number(b.dataset.win))));const tsSel=qs('#ts-svc');if(tsSel)tsSel.addEventListener('change',()=>{curSvc=tsSel.value;refresh();});const mSel=qs('#metric-sel');if(mSel)mSel.addEventListener('change',()=>{selectMetric(mSel.value);});['btn-traces','btn-metrics','btn-logs'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('click',refresh);});const sb=document.getElementById('btn-sse');if(sb)sb.addEventListener('click',toggleSse);refresh();setInterval(refresh,3000);"
 
 /// Renders the embedded `blood-web` dashboard HTML served at `GET /` (or `<base_path>/`).
-pub fn render_dashboard_html(readonly_ui: bool, base_path: str) -> str {
+priv fn render_dashboard_html(readonly_ui: bool, redact: bool, base_path: str) -> str {
     let v = web.View.new<web.NoMsg>()
     v.header { v =>
         v.class("top")
@@ -46,6 +46,9 @@ pub fn render_dashboard_html(readonly_ui: bool, base_path: str) -> str {
             if readonly_ui {
                 v.span { v => v.class("badge b-warn"); v.text("READ-ONLY UI") }
             }
+            if redact {
+                v.span { v => v.class("badge b-ok"); v.text("REDACTED") }
+            }
             if !base_path.is_empty() {
                 v.a("/") { v => v.class("btn"); v.text("<- Console") }
             }
@@ -64,7 +67,7 @@ pub fn render_dashboard_html(readonly_ui: bool, base_path: str) -> str {
             v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "metrics"); v.text("Metrics") }
             v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "logs"); v.text("Logs & SSE") }
             v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "monitors"); v.text("Monitors & Alerts") }
-            if !readonly_ui {
+            if !readonly_ui && !redact {
                 v.button { v => v.type_attr("button"); v.class("tab"); v.data("tab", "federation"); v.text("Federation") }
             }
             v.button { v => v.type_attr("button"); v.class("btn"); v.id("theme-btn"); v.text("Theme") }

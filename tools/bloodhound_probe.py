@@ -357,14 +357,14 @@ def main():
         )
         procs.append(proc)
         assert wait_ready(bh_port), "bloodhound failed to start"
-        print("[PASS] 1/16 bloodhound /health ready")
+        print("[PASS] 1/17 bloodhound /health ready")
 
         # Probe 2: Embedded blood-web dashboard HTML & JS
         st_html, html = http_req(bh_port, "GET", "/")
         st_js, js = http_req(bh_port, "GET", "/app.js")
         assert st_html == 200 and "bloodhound" in html and "HDR Latency Percentiles" in html and "Federation" in html
         assert st_js == 200 and "/api/endpoints" in js and "/api/federation" in js
-        print("[PASS] 2/16 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
+        print("[PASS] 2/17 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
 
         # Probe 3: OTLP trace ingest, Bearer auth, Golden Signals, waterfall & HDR P50/P95/P99
         now_ns = int(time.time() * 1_000_000_000)
@@ -426,7 +426,7 @@ def main():
         assert st_ep == 200 and len(ep["endpoints"]) == 1
         assert ep["endpoints"][0]["endpoint"] == "GET /api/counter"
         assert 1950 <= ep["endpoints"][0]["p99_us"] <= 2000
-        print("[PASS] 3/16 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
+        print("[PASS] 3/17 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
 
         # Probe 4: Logs + trace correlation
         ndjson = json.dumps({"service": "petard", "level": "INFO", "msg": "vm restored in 9us", "trace_id": tid}) + "\n"
@@ -435,7 +435,7 @@ def main():
         st_lq, lq_body = http_req(bh_port, "GET", f"/api/logs?trace_id={tid}")
         lq = json.loads(lq_body)
         assert st_lq == 200 and len(lq["logs"]) == 1 and lq["logs"][0]["trace_id"] == tid
-        print("[PASS] 4/16 Log ingest & trace_id correlation verified")
+        print("[PASS] 4/17 Log ingest & trace_id correlation verified")
 
         # Probe 5: HTTP Prometheus scraping + self-/metrics HDR quantile exposition
         scraped = False
@@ -449,7 +449,7 @@ def main():
         st_pm, pm = http_req(bh_port, "GET", "/metrics")
         assert st_pm == 200 and "bloodhound_spans_ingested_total 21" in pm
         assert 'bloodhound_service_latency_us{service="bloodbal",quantile="0.99"}' in pm, pm
-        print("[PASS] 5/16 Prometheus scraping & self-/metrics HDR exposition verified")
+        print("[PASS] 5/17 Prometheus scraping & self-/metrics HDR exposition verified")
 
         # Probe 6: Synthetic monitor UP -> DOWN (webhook FIRING) -> RECOVERED (webhook RESOLVED)
         target_state["healthy"] = False
@@ -465,7 +465,7 @@ def main():
                 break
             time.sleep(0.25)
         assert any(w.get("state") == "resolved" for w in webhooks), f"missing resolved webhook: {webhooks}"
-        print("[PASS] 6/16 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
+        print("[PASS] 6/17 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
 
         # Probe 7: HTTP/2 h2c check
         h2 = subprocess.run(
@@ -473,7 +473,7 @@ def main():
             capture_output=True, text=True, timeout=5,
         )
         assert h2.returncode == 0 and "HTTP/2 200" in h2.stdout and '"http2":true' in h2.stdout, h2.stdout
-        print("[PASS] 7/16 HTTP/2 h2c prior-knowledge verified")
+        print("[PASS] 7/17 HTTP/2 h2c prior-knowledge verified")
 
         # Probe 8: b4 (4+2 RS) cold snapshot upload via AWS-LC SigV4 + BLAKE3 + valid SQLite 3 header
         st_sn_unauth, _ = http_req(bh_port, "POST", "/api/snapshot")
@@ -490,7 +490,7 @@ def main():
         assert "/bh-cold-archive/latest.json" in b4_objects
         man = json.loads(b4_objects["/bh-cold-archive/latest.json"].decode("utf-8"))
         assert man["key"] == sn["key"] and man["spans"] == 21
-        print("[PASS] 8/16 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
+        print("[PASS] 8/17 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
 
         # Probe 9: Real HTTPS (AWS-LC TLS 1.3) scraping & synthetic monitor verified
         tls_scraped = False
@@ -505,7 +505,7 @@ def main():
         mons = json.loads(mon_body)["monitors"]
         tls_mon = [m for m in mons if m["name"] == "tls-health"][0]
         assert tls_mon["state"] == "ok" and tls_mon["last_status"] == 200, tls_mon
-        print("[PASS] 9/16 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
+        print("[PASS] 9/17 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
 
         # Probe 10: 2-node Ed25519 Peer mTLS 1.3 Federation (unauthenticated rejected, Peer A -> Peer B succeeds)
         # First confirm a raw HTTPS client without MTLS1/AUTH1 proof cannot reach Peer B's /health
@@ -523,7 +523,7 @@ def main():
         fed = json.loads(fed_body)
         assert st_fed == 200 and fed["mtls"] is True and len(fed["peers"]) == 1, fed
         assert fed["peers"][0]["ok"] is True and fed["peers"][0]["status"] == 200 and "overview" in fed["peers"][0], fed
-        print("[PASS] 10/16 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
+        print("[PASS] 10/17 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
 
         # Probe 11: Public --readonly-ui fail-closed mode + /api/federation redaction + --base-path + security headers
         ro1_port = free_port()
@@ -580,7 +580,7 @@ def main():
         assert st_w200 == 200
         st_pub_ep, _ = http_req(ro2_port, "GET", "/api/endpoints")
         assert st_pub_ep == 200
-        print("[PASS] 11/16 Public --readonly-ui fail-closed, --base-path /observability, /api/federation redaction & security headers verified")
+        print("[PASS] 11/17 Public --readonly-ui fail-closed, --base-path /observability, /api/federation redaction & security headers verified")
 
         # Probe 12: Full b4 cold archive restore CLI (`bloodhound restore --b4 ...`) -> restart -> verify 21 spans + HDR survive!
         restored_dir = os.path.join(tmp, "restored_data")
@@ -607,7 +607,7 @@ def main():
         rov = json.loads(rov_body)
         r_bb = [s for s in rov["services"] if s["service"] == "bloodbal"][0]
         assert st_rov == 200 and r_bb["spans"] == 20 and 1950 <= r_bb["p99_us"] <= 2000, rov
-        print("[PASS] 12/16 b4 cold archive restore CLI (BLAKE3 verified + DNS localhost + full HDR persistence) verified")
+        print("[PASS] 12/17 b4 cold archive restore CLI (BLAKE3 verified + DNS localhost + full HDR persistence) verified")
 
         # Probe 13: Re-entrant OTLP monitor (monitored daemon synchronously POSTs OTLP span back to bloodhound during GET /health!)
         reent_bh_port = free_port()
@@ -674,7 +674,7 @@ def main():
                     break
             time.sleep(0.15)
         assert reent_ok, "re-entrant OTLP monitor did not complete cleanly with both monitor OK and OTLP span ingested!"
-        print("[PASS] 13/16 Non-blocking Poll outbound probes (re-entrant OTLP monitor, zero A->B->A deadlock) verified")
+        print("[PASS] 13/17 Non-blocking Poll outbound probes (re-entrant OTLP monitor, zero A->B->A deadlock) verified")
 
         # Probe 14: Time-series API (/api/timeseries) returns span_series (HDR P50/P95/P99) + metric_series + metric_names
         st_ts, ts_body = http_req(bh_port, "GET", "/api/timeseries?window_ms=3600000&buckets=12")
@@ -683,7 +683,7 @@ def main():
         assert sum(b["count"] for b in ts_obj["span_series"]) >= 20, ts_obj["span_series"]
         assert max(b["p99_us"] for b in ts_obj["span_series"]) >= 1900, ts_obj["span_series"]
         assert len(ts_obj.get("metric_names", [])) >= 1 and len(ts_obj.get("metric_series", [])) == 12, ts_obj
-        print("[PASS] 14/16 Time-series API (/api/timeseries span HDR + metric buckets) & app.js syntax verified")
+        print("[PASS] 14/17 Time-series API (/api/timeseries span HDR + metric buckets) & app.js syntax verified")
 
         # Helpers to build real OTLP Protobuf wire messages (zero external python deps)
         def pb_varint(v):
@@ -739,7 +739,7 @@ def main():
         st_pbt, pbt_body = http_req(bh_port, "GET", "/api/traces/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         pbt_json = json.loads(pbt_body)
         assert st_pbt == 200 and len(pbt_json["spans"]) == 1 and pbt_json["spans"][0]["service"] == "pb-http-svc" and pbt_json["spans"][0]["duration_us"] == 4200, pbt_json
-        print("[PASS] 15/16 OTLP/HTTP Protobuf (application/x-protobuf) trace ingest verified")
+        print("[PASS] 15/17 OTLP/HTTP Protobuf (application/x-protobuf) trace ingest verified")
 
         # Probe 16: Dedicated OTLP/gRPC listener (`--grpc-listen`) over HTTP/2 h2c with trailers (`grpc-status: 0` & `16`)
         grpc_http_port = free_port()
@@ -830,9 +830,92 @@ def main():
         assert st_gm == 200 and "99.5" in gm_body and "go-grpc-orders" in gm_body, gm_body
         st_gl, gl_body = http_req(grpc_http_port, "GET", "/api/logs?trace_id=cccccccccccccccccccccccccccccccc")
         assert st_gl == 200 and "order committed via grpc" in gl_body and '"severity":"ERROR"' in gl_body, gl_body
-        print("[PASS] 16/16 OTLP/gRPC over HTTP/2 h2c (--grpc-listen, Trace/Metrics/Logs, trailers grpc-status:0/16) verified")
+        print("[PASS] 16/17 OTLP/gRPC over HTTP/2 h2c (--grpc-listen, Trace/Metrics/Logs, trailers grpc-status:0/16) verified")
 
-        print("Summary: 16/16 Bloodhound v0.1.5 E2E observability probes passed!")
+        # Probe 17: Two-layer public hardening (--readonly-ui + --redact + dedicated --ingest-listen)
+        pub_port = free_port()
+        ing_port = free_port()
+        red_cfg = os.path.join(tmp, "redacted.toml")
+        with open(red_cfg, "w") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{pub_port}"\ningest_listen = "127.0.0.1:{ing_port}"\n'
+                f'data_dir = "{os.path.join(tmp, "red_data")}"\nreadonly_ui = true\nredact = true\n\n'
+                f'[[monitors]]\nname = "secret-sql"\nurl = "http://127.0.0.1:{target_port}/health"\n'
+                f'interval_sec = 5\nexpect_status = 200\nfor_checks = 1\n'
+            )
+        red_proc = subprocess.Popen(
+            [bin_path, "server", "--config", red_cfg],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        procs.append(red_proc)
+        assert wait_ready(pub_port), "bloodhound --readonly-ui --redact --ingest-listen failed to start"
+
+        # 1. Public listener must reject writes with 403 and hide Federation tab + show READ-ONLY UI & REDACTED badges
+        st_pw, _ = http_req(pub_port, "POST", "/v1/traces", otlp_payload)
+        assert st_pw == 403, f"expected 403 on public readonly-ui listener, got {st_pw}"
+        st_phtml, phtml = http_req(pub_port, "GET", "/")
+        assert st_phtml == 200 and "READ-ONLY UI" in phtml and "REDACTED" in phtml and 'data-tab="federation"' not in phtml
+        st_ph, ph_body = http_req(pub_port, "GET", "/health")
+        assert st_ph == 200 and '"readonly_ui":true' in ph_body and '"redacted":true' in ph_body, ph_body
+
+        # 2. Internal ingest listener must reject UI GET / with 404, but accept OTLP writes without token
+        st_iui, _ = http_req(ing_port, "GET", "/")
+        assert st_iui == 404, f"expected 404 on ingest-only listener GET /, got {st_iui}"
+        sens_trace = json.dumps({
+            "resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "edge"}}]},
+                "scopeSpans": [{"spans": [{
+                    "traceId": "dddddddddddddddddddddddddddddddd",
+                    "spanId": "1111222233334444",
+                    "name": "GET /secret",
+                    "kind": 2,
+                    "startTimeUnixNano": str(now_ns),
+                    "endTimeUnixNano": str(now_ns + 1_000_000),
+                    "status": {"code": 1},
+                    "attributes": [
+                        {"key": "authorization", "value": {"stringValue": "Bearer supersecret"}},
+                        {"key": "url.path", "value": {"stringValue": "/api/items?token=leakme"}},
+                        {"key": "backend", "value": {"stringValue": "127.0.0.1:8381"}},
+                    ],
+                }]}],
+            }]
+        })
+        st_it, _ = http_req(ing_port, "POST", "/v1/traces", sens_trace)
+        assert st_it == 200
+        sens_metric = json.dumps({
+            "resourceMetrics": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "bloodbal"}}]},
+                "scopeMetrics": [{"metrics": [{
+                    "name": "bloodbal_backend_healthy",
+                    "gauge": {"dataPoints": [{
+                        "timeUnixNano": str(now_ns),
+                        "asDouble": 1.0,
+                        "attributes": [
+                            {"key": "pool", "value": {"stringValue": "petard"}},
+                            {"key": "backend", "value": {"stringValue": "unix:/run/bloodmist-data/cluster/petard.sock"}},
+                        ],
+                    }]},
+                }]}],
+            }]
+        })
+        st_im, _ = http_req(ing_port, "POST", "/v1/metrics", sens_metric)
+        assert st_im == 200
+        sens_log = json.dumps({"service": "edge", "level": "WARN", "msg": "retry 127.0.0.1:8380 Bearer topsecret"})
+        st_il, _ = http_req(ing_port, "POST", "/v1/logs", sens_log)
+        assert st_il == 200
+
+        # 3. Verify all internal targets, unix sockets, secrets, and query strings are scrubbed on public reads!
+        st_rmon, rmon_body = http_req(pub_port, "GET", "/api/monitors")
+        assert st_rmon == 200 and "internal://secret-sql" in rmon_body and "127.0.0.1" not in rmon_body, rmon_body
+        st_rmet, rmet_body = http_req(pub_port, "GET", "/api/metrics?name=bloodbal_backend_healthy")
+        assert st_rmet == 200 and "unix-socket" in rmet_body and "/run/" not in rmet_body and "petard.sock" not in rmet_body, rmet_body
+        st_rtr, rtr_body = http_req(pub_port, "GET", "/api/traces/dddddddddddddddddddddddddddddddd")
+        assert st_rtr == 200 and "supersecret" not in rtr_body and "leakme" not in rtr_body and "8381" not in rtr_body and '"/api/items"' in rtr_body, rtr_body
+        st_rlog, rlog_body = http_req(pub_port, "GET", "/api/logs")
+        assert st_rlog == 200 and "127.0.0.1" not in rlog_body and "topsecret" not in rlog_body and "[redacted]" in rlog_body, rlog_body
+        print("[PASS] 17/17 Public --redact + --readonly-ui + dedicated --ingest-listen defense-in-depth verified")
+
+        print("Summary: 17/17 Bloodhound v0.1.6 E2E observability probes passed!")
     finally:
         for p in procs:
             stop_proc(p)

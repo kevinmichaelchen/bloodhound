@@ -13,7 +13,7 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 - **Non-Blocking HTTP & HTTPS (`tls.Tls` + `std.sys.Dns`) Scraping, Monitors & Webhooks:** Resolves real DNS hostnames (`https://demo.bloodstack.org/health`) and IPs, runs plain-HTTP scrapes and synthetic monitors asynchronously on the `std.sys.Poll` reactor (zero A→B→A re-entrant OTLP deadlocks, bounded 3s read timeouts), supports HTTPS (`--ca-cert` or OS roots), evaluates error-rate rules (`[[alerts]]`), and dispatches deduplicated `firing → resolved` JSON webhooks.
 - **`b4` (`4+2` RS) Cold Snapshot Archiving & Restore CLI:** Checkpoints the `bsqlite` WAL, hashes the snapshot with BLAKE3-128, and uploads `<bucket>/bloodhound-<ts>.sqlite` + `latest.json` via AWS-LC `AWS4-HMAC-SHA256` SigV4 (`--snapshot-interval-sec` or `POST /api/snapshot`). Restore any snapshot fail-closed with `bloodhound restore --b4 ...` (verifies SQLite 3 magic + BLAKE3-128).
 - **Ed25519 Peer mTLS 1.3 Federation:** Mutually-authenticated `MTLS1`/`AUTH1`/`OK` TLS 1.3 server enforcement (`--peer-ca`) and multi-collector fleet rollup (`GET /api/federation`, `--federation-peers`), wire-compatible with `bloodrow`, `bloodpact`, and `b4`.
-- **Fail-Closed Public Read-Only Mode (`--readonly-ui`) & `--base-path`:** Expose a public live observability console behind `bloodbal`/`bloodmist` (e.g. `--readonly-ui --base-path /observability`) with `READ-ONLY UI` badge, 30s idle/slowloris eviction, `/api/federation` auth redaction, `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY`, and strict `403`/`401` write gating on `POST /v1/*` and `POST /api/snapshot`.
+- **Fail-Closed Public Read-Only Mode (`--readonly-ui`), `--redact`, `--ingest-listen` & `--base-path`:** Expose a public live observability console behind `bloodbal`/`bloodmist` (e.g. `--readonly-ui --redact --base-path /observability --ingest-listen 127.0.0.1:4319`) with `READ-ONLY UI` + `REDACTED` badges, automatic scrubbing of loopback/private IPs, ports, `unix:` sockets, filesystem paths, query strings, and auth tokens, 30s idle/slowloris eviction, strict `403`/`401` write gating on the public listener, and a dedicated internal-only OTLP ingest listener.
 - **Embedded `blood-web` Dashboard & `--top` TUI:** Time-range picker (`15m / 1h / 6h / 24h`), interactive pure-SVG time-series charts (Span Throughput & Errors, HDR Latency P50/P95/P99 over time, and Prometheus Metric min/avg/max via `/api/timeseries`), indented parent→child **Distributed Trace Waterfall** with clickable span attributes inspector, Metrics, Logs with live `EventSource` SSE streaming toggle, Monitors & Alerts, `bloodhound query`, and live `bloodhound --top`.
 
 ## Measured Performance (`bloodwrk`, Apple Silicon, `--opt 3 --lto thin`)
@@ -49,7 +49,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
 ./target/bloodhound --top --target 127.0.0.1:4318
 ./target/bloodhound query endpoints --target 127.0.0.1:4318
 
-# 7. Run the 16-part E2E observability probe (incl. live OTLP/gRPC + HTTP/protobuf)
+# 7. Run the 17-part E2E observability probe (incl. OTLP/gRPC, HTTP/protobuf & --redact hardening)
 python3 tools/bloodhound_probe.py ./target/bloodhound
 ```
 

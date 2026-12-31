@@ -36,7 +36,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("bloodhound ${otlp.BLOODHOUND_VERSION} — Pure-Blood Observability, Tracing, Metrics & Alerting")
     out_ln("Usage:")
     out_ln("  bloodhound server  [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--grpc-listen 127.0.0.1:4317]")
-    out_ln("                     [--base-path /observability] [--data ./bloodhound_data] [--ingest-token TOK] [--readonly-ui]")
+    out_ln("                     [--ingest-listen 127.0.0.1:4319] [--base-path /observability] [--data ./bloodhound_data]")
+    out_ln("                     [--ingest-token TOK] [--readonly-ui] [--redact]")
     out_ln("                     [--tls-cert cert.pem --tls-key key.pem] [--ca-cert ca.pem]")
     out_ln("                     [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
     out_ln("                     [--federation-peers h1:p1,h2:p2] [--b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots]")
@@ -154,6 +155,8 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             cfg.listen = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--grpc-listen" && j + 1u64 < args.len() {
             cfg.grpc_listen = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--ingest-listen" && j + 1u64 < args.len() {
+            cfg.ingest_listen = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--base-path" && j + 1u64 < args.len() {
             cfg.base_path = bhconfig.normalize_base_path(args[j + 1u64]); j = j + 2u64
         } else if a == "--key" && j + 1u64 < args.len() {
@@ -164,6 +167,8 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             cfg.ingest_token = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--readonly-ui" {
             cfg.readonly_ui = true; j = j + 1u64
+        } else if a == "--redact" {
+            cfg.redact = true; j = j + 1u64
         } else if a == "--tls-cert" && j + 1u64 < args.len() {
             cfg.tls_cert = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--tls-key" && j + 1u64 < args.len() {

@@ -35,6 +35,11 @@
 - [x] **Versioned asset cache-busting & `Cache-Control` headers (`pkg/server/ui.blood`, `pkg/server/server.blood`):** Emits `/app.js?v=<version>` with `immutable` caching and `no-cache, no-store` on HTML and unversioned `/app.js` so Cloudflare/CDN edges never serve stale dashboard JS after upgrades
 - [x] **16-part E2E probe suite (`tools/bloodhound_probe.py`):** Added Probes 15 & 16 verifying `application/x-protobuf` and live HTTP/2 `h2c` gRPC TraceService/MetricsService/LogsService export, `grpc-status: 0`/`16` trailers, and 5-byte gRPC responses
 
+## v0.1.6 — Public Telemetry Redaction (`--redact`) & Split Read-Only/Ingest Listener (`--ingest-listen`) ✅
+- [x] **Pure-Blood public redaction engine (`pkg/otlp/redact.blood`, `caps: []`, `--redact`):** Automatically scrubs loopback/RFC 1918 IPs, internal ports, `unix:` socket paths, filesystem paths, URL query strings, and sensitive auth/secret keys across `/api/monitors`, `/api/alerts`, `/api/metrics`, `/api/traces/:id`, `/api/logs`, SSE log streams, and `/health`
+- [x] **Two-layer public read-only hardening (`--ingest-listen` + `--readonly-ui`):** Separates the public read-only UI/query listener (`--listen`, strictly `403` on all writes, hides Federation tab, shows `READ-ONLY UI` + `REDACTED` badges) from a dedicated internal loopback-only OTLP ingest listener (`--ingest-listen`, exposes ONLY OTLP HTTP/gRPC ingest + `/health`)
+- [x] **17-part E2E probe suite (`tools/bloodhound_probe.py`):** Added Probe 17 verifying 403 public write rejection, 404 UI rejection on `--ingest-listen`, and full scrubbing of IPs, Unix sockets, Bearer tokens, and query strings
+
 ## Next Up (Prioritized Backlog)
 - [ ] **1. Rich trace/log search & generalized metric/P99 alerting:** Filter traces by `service`, `status=error`, `min_duration_ms`, and attributes; alert on any scraped metric or P99 threshold with Slack/Discord/email webhook templates
 - [ ] **2. Built-in host/process metrics (`--host-metrics`):** Collect CPU, RAM, load, disk, and open FDs from `/proc` (Linux) and `sysctl` (macOS) without running `node_exporter`

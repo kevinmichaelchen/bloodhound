@@ -1,0 +1,222 @@
+/// Pure sans-I/O (`caps: []`) public-telemetry redaction helpers for `bloodhound --redact`.
+///
+/// Scrubs internal loopback/RFC1918 addresses, ports, `unix:` sockets, filesystem paths,
+/// URL query strings, and sensitive auth/secret attribute keys so public observability UIs
+/// never leak internal host topology or credentials.
+namespace otlp
+
+priv fn rd_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_sensitive_key(k: str) -> bool {
+    let lk = rd_ascii_lower(k)
+    lk == "authorization"
+        || lk == "cookie"
+        || lk == "set-cookie"
+        || lk == "x-api-key"
+        || lk == "x-forwarded-for"
+        || lk == "x-real-ip"
+        || lk == "client.address"
+        || lk == "net.peer.ip"
+        || lk == "peer.ip"
+        || lk.contains("token")
+        || lk.contains("secret")
+        || lk.contains("password")
+        || lk.contains("passwd")
+        || lk.contains("apikey")
+        || lk.contains("api_key")
+}
+
+priv fn is_topology_key(k: str) -> bool {
+    let lk = rd_ascii_lower(k)
+    lk == "backend"
+        || lk == "instance"
+        || lk == "addr"
+        || lk == "address"
+        || lk == "endpoint"
+        || lk == "target"
+        || lk == "socket"
+        || lk == "net.peer.name"
+        || lk == "net.peer.port"
+        || lk == "net.host.ip"
+        || lk == "net.host.port"
+        || lk == "server.port"
+}
+
+priv fn is_url_key(k: str) -> bool {
+    let lk = rd_ascii_lower(k)
+    lk == "url.full" || lk == "url.path" || lk == "url.query" || lk == "http.url" || lk == "http.target"
+}
+
+priv fn looks_like_internal_target(v: str) -> bool {
+    let lv = rd_ascii_lower(v)
+    lv.starts_with("unix:")
+        || lv.contains("127.0.0.")
+        || lv.contains("localhost")
+        || lv.contains("[::1]")
+        || lv.contains("0.0.0.0")
+        || lv.starts_with("10.")
+        || lv.contains("://10.")
+        || lv.starts_with("192.168.")
+        || lv.contains("://192.168.")
+        || lv.starts_with("172.16.")
+        || lv.starts_with("172.17.")
+        || lv.starts_with("172.18.")
+        || lv.starts_with("172.19.")
+        || lv.starts_with("172.2")
+        || lv.starts_with("172.30.")
+        || lv.starts_with("172.31.")
+        || lv.contains("/run/")
+        || lv.contains("/tmp/")
+        || lv.contains("/opt/")
+        || lv.contains("/var/")
+        || lv.contains("/etc/")
+        || lv.contains("/home/")
+        || lv.contains("/users/")
+}
+
+priv fn strip_query_string(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        if b[i] == 63u8 {
+            return std.text.from_utf8_lossy(b[0u64..i])
+        }
+    }
+    s.clone()
+}
+
+/// Redacts a monitor target URL or alert detail string when `--redact` is active.
+pub fn redact_target_url(name: str, raw: str) -> str {
+    if raw.is_empty() || raw == "*" { return raw.clone() }
+    if !name.is_empty() {
+        return "internal://${name}"
+    }
+    "[redacted]"
+}
+
+/// Redacts internal IPs, ports, socket paths, and bearer tokens from free-form error/log text.
+pub fn redact_text(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let lraw = rd_ascii_lower(raw)
+    if lraw.contains("bearer ") || looks_like_internal_target(raw) {
+        // Token-by-token scrub on whitespace so useful non-sensitive context survives
+        let words = raw.split(" ")
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        let redact_next = false
+        for i in 0u64..words.len() {
+            if i > 0u64 { out.push_byte(32u8) }
+            let w = words[i]
+            let lw = rd_ascii_lower(w)
+            if redact_next {
+                out.push_str("[redacted]")
+                redact_next = false
+            } else if lw == "bearer" {
+                out.push_str("Bearer")
+                redact_next = true
+            } else if looks_like_internal_target(w) {
+                out.push_str("[redacted]")
+            } else {
+                out.push_str(w)
+            }
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    raw.clone()
+}
+
+/// Redacts sensitive keys, internal backend/socket addresses, and URL query strings inside
+/// a flat JSON object (`labels_json` or `attrs_json`).
+pub fn redact_json_object(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if !trimmed.starts_with("{") { return "{}" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let emitted = 0u64
+    let ok = try {
+        let oc = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        if !(oc.kind()? is .Object) { return "{}" }
+        while oc.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let vk = f.value.kind()?
+            if emitted > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8)
+            out.push_str(json_escape(k))
+            out.push_str("\":")
+            if is_sensitive_key(k) {
+                out.push_str("\"[redacted]\"")
+            } else if vk is .Str {
+                let sv = f.value.as_str()?
+                let clean = if is_topology_key(k) {
+                    if sv.starts_with("unix:") {
+                        "unix-socket"
+                    } else if looks_like_internal_target(sv) || sv.contains(":") {
+                        "internal"
+                    } else {
+                        sv
+                    }
+                } else if is_url_key(k) {
+                    if looks_like_internal_target(sv) {
+                        "[redacted]"
+                    } else {
+                        strip_query_string(sv)
+                    }
+                } else if looks_like_internal_target(sv) {
+                    "[redacted]"
+                } else {
+                    sv
+                }
+                out.push_byte(34u8)
+                out.push_str(json_escape(clean))
+                out.push_byte(34u8)
+            } else if vk is .Number {
+                if is_topology_key(k) {
+                    out.push_str("\"internal\"")
+                } else {
+                    let n = f.value.as_f64()?
+                    out.push_str("${n}")
+                }
+            } else if vk is .Bool {
+                let b = f.value.as_bool()?
+                out.push_str(if b { "true" } else { "false" })
+            } else if vk is .Null {
+                out.push_str("null")
+            } else {
+                out.push_str("\"[redacted]\"")
+            }
+            emitted = emitted + 1u64
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return "{}" }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "redact_json_object scrubs backend IPs, unix sockets, secrets, and query strings" {
+    let raw = "{\"pool\":\"petard\",\"backend\":\"unix:/run/bloodmist-data/cluster/petard.sock\"}"
+    let clean = redact_json_object(raw)
+    assert clean.contains("\"pool\":\"petard\"")
+    assert clean.contains("\"backend\":\"unix-socket\"")
+    assert !clean.contains("/run/")
+
+    let raw2 = "{\"pool\":\"bloodrow\",\"backend\":\"127.0.0.1:8381\",\"authorization\":\"Bearer secret123\",\"url.path\":\"/api/x?key=secret\"}"
+    let clean2 = redact_json_object(raw2)
+    assert clean2.contains("\"backend\":\"internal\"")
+    assert clean2.contains("\"authorization\":\"[redacted]\"")
+    assert clean2.contains("\"url.path\":\"/api/x\"")
+    assert !clean2.contains("8381") && !clean2.contains("secret123") && !clean2.contains("key=secret")
+
+    assert redact_target_url("bloodrow-sql", "http://127.0.0.1:8380/health") == "internal://bloodrow-sql"
+    assert redact_target_url("cluster-error-rate", "*") == "*"
+    let rtxt = redact_text("connect failed to http://127.0.0.1:8380/health with Bearer tok123")
+    assert !rtxt.contains("127.0.0.1") && !rtxt.contains("tok123")
+}

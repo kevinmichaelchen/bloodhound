@@ -1,7 +1,7 @@
 /// `bloodhound` — Pure-Blood Observability, Distributed Tracing, Metrics, Logs & Alerting CLI, Server & Live TUI.
 Package {
     name: "bloodhound"
-    version: "0.1.5"
+    version: "0.1.6"
     src: "."
     entry: "bloodhound.main"
     ffi: .Some { value: Ffi {} }

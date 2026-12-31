@@ -29,10 +29,12 @@ pub struct AlertRule {
 pub struct Config {
     pub listen: str
     pub grpc_listen: str
+    pub ingest_listen: str
     pub base_path: str
     pub data_dir: str
     pub ingest_token: str
     pub readonly_ui: bool
+    pub redact: bool
     pub tls_cert: str
     pub tls_key: str
     pub ca_cert: str
@@ -58,10 +60,12 @@ pub fn Config.defaults() -> Config {
     Config {
         listen: "127.0.0.1:4318",
         grpc_listen: "",
+        ingest_listen: "",
         base_path: "",
         data_dir: "./bloodhound_data",
         ingest_token: "",
         readonly_ui: false,
+        redact: false,
         tls_cert: "",
         tls_key: "",
         ca_cert: "",
@@ -167,10 +171,12 @@ pub fn normalize_base_path(raw: str) -> str {
 priv fn apply_server_entries(mut cfg: Config, es: Vec<toml.Entry>) {
     cfg.listen = entries_str(es, "listen", cfg.listen)
     cfg.grpc_listen = entries_str(es, "grpc_listen", cfg.grpc_listen)
+    cfg.ingest_listen = entries_str(es, "ingest_listen", cfg.ingest_listen)
     cfg.base_path = normalize_base_path(entries_str(es, "base_path", cfg.base_path))
     cfg.data_dir = entries_str(es, "data_dir", cfg.data_dir)
     cfg.ingest_token = entries_str(es, "ingest_token", cfg.ingest_token)
     cfg.readonly_ui = entries_bool(es, "readonly_ui", cfg.readonly_ui)
+    cfg.redact = entries_bool(es, "redact", cfg.redact)
     cfg.tls_cert = entries_str(es, "tls_cert", cfg.tls_cert)
     cfg.tls_key = entries_str(es, "tls_key", cfg.tls_key)
     cfg.ca_cert = entries_str(es, "ca_cert", cfg.ca_cert)

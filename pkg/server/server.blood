@@ -6,6 +6,7 @@ priv const IDLE_TIMEOUT_MS: i64 = 30_000i64
 priv const OUTBOUND_TIMEOUT_MS: i64 = 3_000i64
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_GRPC_LISTENER: u64 = 2u64
+priv const TOKEN_INGEST_LISTENER: u64 = 3u64
 priv const TOKEN_CLIENT_BASE: u64 = 100u64
 priv const TOKEN_OUTBOUND_BASE: u64 = 2000u64
 priv const MAX_CLIENTS: u64 = 128u64
@@ -39,6 +40,7 @@ priv struct ParsedReq {
     content_type: str = ""
     body: Vec<u8>
     close_after: bool = false
+    is_ingest_listener: bool = false
 }
 
 priv struct HttpReply {
@@ -58,6 +60,7 @@ priv struct ClientSlot {
     raw_fd: i32
     is_tls: bool
     tls_ready: bool
+    is_ingest_listener: bool
     is_sse: bool
     sse_last_id: i64
     last_active_ms: i64
@@ -73,6 +76,7 @@ priv fn ClientSlot.empty() -> ClientSlot {
         raw_fd: -1i32,
         is_tls: false,
         tls_ready: false,
+        is_ingest_listener: false,
         is_sse: false,
         sse_last_id: 0i64,
         last_active_ms: 0i64,
@@ -205,8 +209,8 @@ priv fn const_time_eq(a: str, b: str) -> bool {
     diff == 0u8
 }
 
-priv fn check_write_auth(cfg: bhconfig.Config, auth_hdr: str) -> Option<HttpReply> {
-    if cfg.readonly_ui && cfg.ingest_token.is_empty() {
+priv fn check_write_auth(cfg: bhconfig.Config, auth_hdr: str, is_ingest_listener: bool) -> Option<HttpReply> {
+    if !is_ingest_listener && cfg.readonly_ui && cfg.ingest_token.is_empty() {
         return .Some(HttpReply {
             status: "403 Forbidden",
             content_type: "application/json",
@@ -309,22 +313,24 @@ priv fn format_h1_response(rep: HttpReply, close_after: bool) -> Vec<u8> {
     vec_from_slice(out.view_of())
 }
 
-priv fn build_monitors_json(trackers: [alert.Tracker]) -> str {
+priv fn build_monitors_json(trackers: [alert.Tracker], redact: bool) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"monitors\":[")
     for i in 0u64..trackers.len() {
         let t = trackers[i]
         if i > 0u64 { out.push_byte(44u8) }
+        let tgt = if redact { otlp.redact_target_url(t.name, t.target) } else { t.target }
+        let lerr = if redact { otlp.redact_text(t.last_error) } else { t.last_error }
         out.push_str("{\"name\":\"")
         out.push_str(otlp.json_escape(t.name))
         out.push_str("\",\"kind\":\"")
         out.push_str(otlp.json_escape(t.kind))
         out.push_str("\",\"target\":\"")
-        out.push_str(otlp.json_escape(t.target))
+        out.push_str(otlp.json_escape(tgt))
         out.push_str("\",\"state\":\"")
         out.push_str(t.state.label())
         out.push_str("\",\"consecutive_failures\":${t.consecutive_failures},\"last_status\":${t.last_status},\"last_latency_ms\":${t.last_latency_ms},\"last_error\":\"")
-        out.push_str(otlp.json_escape(t.last_error))
+        out.push_str(otlp.json_escape(lerr))
         out.push_str("\",\"last_checked_ms\":${t.last_checked_ms}}")
     }
     out.push_str("]}")
@@ -353,8 +359,20 @@ priv fn handle_request(
     }
     let route = strip_base_path(req.path, cfg.base_path)
 
+    if req.is_ingest_listener {
+        // Dedicated internal ingest listener exposes ONLY OTLP ingest + /health
+        let ok_route = (req.method == "GET" && route == "/health")
+            || (req.method == "POST" && (route == "/v1/traces" || route == "/v1/metrics" || route == "/v1/logs"
+                || route == "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+                || route == "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+                || route == "/opentelemetry.proto.collector.logs.v1.LogsService/Export"))
+        if !ok_route {
+            return HttpReply { status: "404 Not Found", content_type: "application/json", body: "{\"error\":\"ingest-only listener\"}" }
+        }
+    }
+
     if req.method == "GET" && (route == "/" || route == "/index.html") {
-        return HttpReply { status: "200 OK", content_type: "text/html; charset=utf-8", body: render_dashboard_html(cfg.readonly_ui, cfg.base_path), cache_control: "no-cache, no-store, must-revalidate" }
+        return HttpReply { status: "200 OK", content_type: "text/html; charset=utf-8", body: render_dashboard_html(cfg.readonly_ui, cfg.redact, cfg.base_path), cache_control: "no-cache, no-store, must-revalidate" }
     }
     if req.method == "GET" && route == "/app.js" {
         let cc = if !query_param(req.query, "v").is_empty() {
@@ -367,7 +385,10 @@ priv fn handle_request(
     if req.method == "GET" && route == "/health" {
         let st = store.stats()
         let b4_on = !cfg.b4_endpoint.is_empty() && !cfg.b4_bucket.is_empty()
-        let body = "{\"ok\":true,\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"tls\":${tls_enabled},\"peer_mtls\":${peer_mtls_enabled},\"readonly_ui\":${cfg.readonly_ui},\"b4_archive\":${b4_on},\"base_path\":\"${otlp.json_escape(cfg.base_path)}\",\"http2\":true,\"grpc\":true,\"grpc_listen\":\"${otlp.json_escape(cfg.grpc_listen)}\",\"otlp_protobuf\":true,\"crypto_backend\":\"blood-tls-awslc\",\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"last_snapshot_key\":\"${otlp.json_escape(store.last_snapshot_key)}\",\"last_snapshot_blake3\":\"${otlp.json_escape(store.last_snapshot_blake3)}\",\"db_size_bytes\":${st.db_size_bytes}}"
+        let gl_pub = if cfg.redact { "" } else { cfg.grpc_listen }
+        let sk_pub = if cfg.redact { "" } else { store.last_snapshot_key }
+        let sb_pub = if cfg.redact { "" } else { store.last_snapshot_blake3 }
+        let body = "{\"ok\":true,\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"tls\":${tls_enabled},\"peer_mtls\":${peer_mtls_enabled},\"readonly_ui\":${cfg.readonly_ui},\"redacted\":${cfg.redact},\"b4_archive\":${b4_on},\"base_path\":\"${otlp.json_escape(cfg.base_path)}\",\"http2\":true,\"grpc\":true,\"grpc_listen\":\"${otlp.json_escape(gl_pub)}\",\"otlp_protobuf\":true,\"crypto_backend\":\"blood-tls-awslc\",\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"last_snapshot_key\":\"${otlp.json_escape(sk_pub)}\",\"last_snapshot_blake3\":\"${otlp.json_escape(sb_pub)}\",\"db_size_bytes\":${st.db_size_bytes}}"
         return HttpReply { status: "200 OK", content_type: "application/json", body }
     }
     if req.method == "GET" && route == "/metrics" {
@@ -380,7 +401,7 @@ priv fn handle_request(
     let is_grpc_metrics = route == "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
     let is_grpc_logs = route == "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
     if req.method == "POST" && (is_grpc_trace || is_grpc_metrics || is_grpc_logs) {
-        if check_write_auth(cfg, req.auth) is .Some(err_rep) {
+        if check_write_auth(cfg, req.auth, req.is_ingest_listener) is .Some(err_rep) {
             let gcode = if err_rep.status.starts_with("403") { "7" } else { "16" }
             let gmsg = if err_rep.status.starts_with("403") { "readonly-ui mode: writes require ingest_token" } else { "invalid ingest token" }
             return HttpReply { status: "200 OK", content_type: "application/grpc", body: "", has_binary: true, body_bytes: [], grpc_status: gcode, grpc_message: gmsg }
@@ -421,7 +442,7 @@ priv fn handle_request(
 
     // OTLP / NDJSON Ingest endpoints (JSON and Protobuf `application/x-protobuf`)
     if req.method == "POST" && (route == "/v1/traces" || route == "/v1/metrics" || route == "/v1/logs") {
-        if check_write_auth(cfg, req.auth) is .Some(err_rep) { return err_rep }
+        if check_write_auth(cfg, req.auth, req.is_ingest_listener) is .Some(err_rep) { return err_rep }
         let is_pb = ascii_lower(req.content_type).contains("protobuf")
         if route == "/v1/traces" {
             let spans = if is_pb { otlp.parse_otlp_traces_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_traces(req.body.view_of()) }
@@ -449,7 +470,7 @@ priv fn handle_request(
 
     // On-demand b4 (4+2 RS) cold archive snapshot trigger
     if req.method == "POST" && route == "/api/snapshot" {
-        if check_write_auth(cfg, req.auth) is .Some(err_rep) { return err_rep }
+        if check_write_auth(cfg, req.auth, false) is .Some(err_rep) { return err_rep }
         let res = upload_b4_snapshot(cfg, mut store, now_ms)
         if res.ok {
             return HttpReply {
@@ -490,8 +511,8 @@ priv fn handle_request(
         }
     }
     if req.method == "GET" && route == "/api/federation" {
-        if cfg.readonly_ui {
-            if check_write_auth(cfg, req.auth) is .Some(err_rep) { return err_rep }
+        if cfg.readonly_ui || cfg.redact {
+            if check_write_auth(cfg, req.auth, false) is .Some(err_rep) { return err_rep }
         }
         return HttpReply { status: "200 OK", content_type: "application/json", body: query_federation_json(cfg) }
     }
@@ -502,31 +523,31 @@ priv fn handle_request(
     }
     if req.method == "GET" && route.starts_with("/api/traces/") {
         let tid = route[12u64..route.len()].clone()
-        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_trace_detail_json(tid) }
+        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_trace_detail_json(tid, cfg.redact) }
     }
     if req.method == "GET" && route == "/api/metrics" {
         let svc = query_param(req.query, "service")
         let name = query_param(req.query, "name")
         let lim = parse_u64_default(query_param(req.query, "limit"), 100u64)
-        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_metrics_json(svc, name, lim) }
+        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_metrics_json(svc, name, lim, cfg.redact) }
     }
     if req.method == "GET" && route == "/api/logs" {
         let svc = query_param(req.query, "service")
         let tid = query_param(req.query, "trace_id")
         let since_id = parse_i64_default(query_param(req.query, "since_id"), 0i64)
         let lim = parse_u64_default(query_param(req.query, "limit"), 100u64)
-        let (json, _m) = store.query_logs_json(svc, tid, since_id, lim)
+        let (json, _m) = store.query_logs_json(svc, tid, since_id, lim, cfg.redact)
         return HttpReply { status: "200 OK", content_type: "application/json", body: json }
     }
     if req.method == "GET" && route == "/api/logs/stream" {
         return HttpReply { status: "200 OK", content_type: "text/event-stream", body: ": connected\n\n", is_sse: true }
     }
     if req.method == "GET" && route == "/api/monitors" {
-        return HttpReply { status: "200 OK", content_type: "application/json", body: build_monitors_json(trackers) }
+        return HttpReply { status: "200 OK", content_type: "application/json", body: build_monitors_json(trackers, cfg.redact) }
     }
     if req.method == "GET" && route == "/api/alerts" {
         let lim = parse_u64_default(query_param(req.query, "limit"), 50u64)
-        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_alerts_json(lim) }
+        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_alerts_json(lim, cfg.redact) }
     }
 
     HttpReply { status: "404 Not Found", content_type: "application/json", body: "{\"error\":\"not found\"}" }
@@ -943,7 +964,7 @@ priv fn process_h2(
                         break
                     }
                 }
-                let parsed = ParsedReq { method, path, query, auth, content_type, body: move message.body }
+                let parsed = ParsedReq { method, path, query, auth, content_type, body: move message.body, is_ingest_listener: slot.is_ingest_listener }
                 let rep = handle_request(parsed, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers, now_ms)
                 let rb: Vec<u8> = if rep.has_binary { move rep.body_bytes } else { vec_from_slice(std.bytes.of_str(rep.body)) }
                 let fields: Vec<http.H2Field> = [
@@ -1111,6 +1132,38 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
         }
     }
 
+    // Optional dedicated internal OTLP ingest listener (e.g. 127.0.0.1:8481) so `--listen`
+    // can stay strictly `--readonly-ui` while loopback daemons push OTLP traces/metrics/logs.
+    let raw_ingest_l = -1i32
+    if !cfg.ingest_listen.is_empty() {
+        let .Some(iaddr) = parse_bind(cfg.ingest_listen) else {
+            std.sys.Stdio.eprintln("bloodhound: invalid ingest_listen address: ${cfg.ingest_listen}")
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(std.os.from_raw(raw_l))
+            if raw_grpc_l >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(raw_grpc_l)) }
+            tls_srv_close(move tls_srv)
+            store.close()
+            return 1u8
+        }
+        let il_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(iaddr, lopts)?) } catch { e => .Err(e) }
+        match move il_res {
+            .Ok(ifd) => {
+                let _inb = try { std.sys.Net.set_nonblocking(ifd, true)?; true } catch { std.sys.IoError { .. } => false }
+                raw_ingest_l = std.os.into_raw(move ifd)
+                let _ireg = try { std.sys.Poll.register(mut poller, raw_ingest_l, std.sys.Token { raw: TOKEN_INGEST_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+            }
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bloodhound: failed to bind ingest_listen ${cfg.ingest_listen}")
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Net.close_quiet(std.os.from_raw(raw_l))
+                if raw_grpc_l >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(raw_grpc_l)) }
+                tls_srv_close(move tls_srv)
+                store.close()
+                return 1u8
+            }
+        }
+    }
+
     // Initialize synthetic monitors + alert rule trackers
     let trackers: Vec<alert.Tracker> = []
     let last_scrape_ms: Vec<i64> = []
@@ -1140,8 +1193,10 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     let scheme = if tls_enabled { "https" } else { "http" }
     let mtls_lbl = if peer_mtls_enabled { " peer_mtls=ed25519" } else { "" }
     let ro_lbl = if cfg.readonly_ui { " readonly_ui=true" } else { "" }
+    let red_lbl = if cfg.redact { " redact=true" } else { "" }
     let grpc_lbl = if !cfg.grpc_listen.is_empty() { " grpc=${cfg.grpc_listen}" } else { "" }
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("bloodhound ${otlp.BLOODHOUND_VERSION} (OTLP JSON/Protobuf/gRPC + Prometheus + Logs + Monitors, HTTP/2 + AWS-LC TLS${mtls_lbl}${ro_lbl}${grpc_lbl}) listening on ${scheme}://${cfg.listen} (db=${store.db_path})\n"))?; true } catch { std.sys.IoError { .. } => false }
+    let ing_lbl = if !cfg.ingest_listen.is_empty() { " ingest=${cfg.ingest_listen}" } else { "" }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("bloodhound ${otlp.BLOODHOUND_VERSION} (OTLP JSON/Protobuf/gRPC + Prometheus + Logs + Monitors, HTTP/2 + AWS-LC TLS${mtls_lbl}${ro_lbl}${red_lbl}${grpc_lbl}${ing_lbl}) listening on ${scheme}://${cfg.listen} (db=${store.db_path})\n"))?; true } catch { std.sys.IoError { .. } => false }
 
     let last_bg_ms = 0i64
     let last_prune_ms = now_epoch_ms()
@@ -1160,7 +1215,7 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
             for si in 0u64..MAX_CLIENTS {
                 if !slots[si].alive { continue }
                 if slots[si].is_sse {
-                    let (json, new_id) = store.query_logs_json("", "", slots[si].sse_last_id, 20u64)
+                    let (json, new_id) = store.query_logs_json("", "", slots[si].sse_last_id, 20u64, cfg.redact)
                     if new_id > slots[si].sse_last_id {
                         slots[si].sse_last_id = new_id
                         slots[si].last_active_ms = now_ms
@@ -1188,8 +1243,10 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
 
         for ei in 0u64..evs.len() {
             let tok = evs[ei].token.raw
-            if tok == TOKEN_LISTENER || (raw_grpc_l >= 0i32 && tok == TOKEN_GRPC_LISTENER) {
-                let acc_raw = if tok == TOKEN_GRPC_LISTENER { raw_grpc_l } else { raw_l }
+            if tok == TOKEN_LISTENER || (raw_grpc_l >= 0i32 && tok == TOKEN_GRPC_LISTENER) || (raw_ingest_l >= 0i32 && tok == TOKEN_INGEST_LISTENER) {
+                let is_ing_tok = raw_ingest_l >= 0i32 && tok == TOKEN_INGEST_LISTENER
+                let acc_raw = if is_ing_tok { raw_ingest_l } else if tok == TOKEN_GRPC_LISTENER { raw_grpc_l } else { raw_l }
+                let use_tls = tls_enabled && !is_ing_tok
                 let acc_done = false
                 while !acc_done {
                     let lfd = std.os.from_raw(acc_raw)
@@ -1208,9 +1265,10 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                                     slots[idx] = ClientSlot.empty()
                                     slots[idx].alive = true
                                     slots[idx].raw_fd = rfd
-                                    slots[idx].is_tls = tls_enabled
+                                    slots[idx].is_tls = use_tls
+                                    slots[idx].is_ingest_listener = is_ing_tok
                                     slots[idx].last_active_ms = now_ms
-                                    if tls_enabled {
+                                    if use_tls {
                                         let taken_srv = std.mem.replace(mut tls_srv, TlsServerOpt.Disabled)
                                         match move taken_srv {
                                             .Enabled(srv) => {
@@ -1447,8 +1505,10 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                         match parse_h1_request(slots[idx].rx.view_of()) {
                             .Some((req, consumed)) => {
                                 slots[idx].rx.consume(consumed)
-                                let want_close = req.close_after
-                                let rep = handle_request(req, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers.view_of(), now_ms)
+                                let req2 = req
+                                req2.is_ingest_listener = slots[idx].is_ingest_listener
+                                let want_close = req2.close_after
+                                let rep = handle_request(req2, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers.view_of(), now_ms)
                                 let wire = format_h1_response(rep, want_close)
                                 if !send_slot_bytes(mut slots[idx], mut tslots[idx], wire.view_of()) {
                                     close_me = true
