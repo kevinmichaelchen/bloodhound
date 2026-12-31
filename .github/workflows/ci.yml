@@ -36,5 +36,5 @@ jobs:
           chmod +x scripts/build.sh
           ./scripts/build.sh
 
-      - name: Run 11-part E2E observability probe
+      - name: Run 12-part E2E observability probe
         run: python3 tools/bloodhound_probe.py ./target/bloodhound

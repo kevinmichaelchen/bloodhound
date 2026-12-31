@@ -10,11 +10,18 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 
 - **OTLP/HTTP JSON Receiver (`:4318`):** Plug-and-play ingestion for `POST /v1/traces`, `POST /v1/metrics`, and `POST /v1/logs` (plus NDJSON logs) with constant-time Bearer `--ingest-token` authentication. Works out of the box with `bloodbal`, `bloodmist`, `bloodkey`, `b4`, `bloodrow`, `bloodpact`, and any standard OpenTelemetry SDK.
 - **HDR Latency Percentiles (`pkg/hdr`, `caps: []`):** Fixed-memory 22.5 KiB log-linear HDR histograms (`0..255 µs` 1 µs exact, `<=0.39%` relative error up to 268 s) computing real **P50 / P95 / P99** per service (`/api/overview`), per endpoint (`/api/endpoints`), and in Prometheus `/metrics` (`bloodhound_service_latency_us`).
-- **HTTP & HTTPS (`tls.Tls`) Prometheus Scraping, Monitors & Webhooks:** Periodically scrapes `http://` and `https://` Prometheus `0.0.4` endpoints (`[[scrape]]`, `--ca-cert`), probes synthetic monitors (`[[monitors]]`), evaluates error-rate rules (`[[alerts]]`), and dispatches deduplicated `firing → resolved` JSON webhooks.
-- **`b4` (`4+2` RS) Cold Snapshot Archiving:** Checkpoints the `bsqlite` WAL, hashes the snapshot with BLAKE3-128, and uploads `<bucket>/bloodhound-<ts>.sqlite` + `latest.json` via AWS-LC `AWS4-HMAC-SHA256` SigV4 on schedule (`--snapshot-interval-sec`) or on-demand (`POST /api/snapshot`).
+- **HTTP & HTTPS (`tls.Tls` + `std.sys.Dns`) Prometheus Scraping, Monitors & Webhooks:** Resolves real DNS hostnames (`https://demo.bloodstack.org/health`) and IPs, scrapes `http://` and `https://` Prometheus `0.0.4` endpoints (`[[scrape]]`, `--ca-cert` or OS roots), probes synthetic monitors (`[[monitors]]`), evaluates error-rate rules (`[[alerts]]`), and dispatches deduplicated `firing → resolved` JSON webhooks.
+- **`b4` (`4+2` RS) Cold Snapshot Archiving & Restore CLI:** Checkpoints the `bsqlite` WAL, hashes the snapshot with BLAKE3-128, and uploads `<bucket>/bloodhound-<ts>.sqlite` + `latest.json` via AWS-LC `AWS4-HMAC-SHA256` SigV4 (`--snapshot-interval-sec` or `POST /api/snapshot`). Restore any snapshot fail-closed with `bloodhound restore --b4 ...` (verifies SQLite 3 magic + BLAKE3-128).
 - **Ed25519 Peer mTLS 1.3 Federation:** Mutually-authenticated `MTLS1`/`AUTH1`/`OK` TLS 1.3 server enforcement (`--peer-ca`) and multi-collector fleet rollup (`GET /api/federation`, `--federation-peers`), wire-compatible with `bloodrow`, `bloodpact`, and `b4`.
-- **Fail-Closed Public Read-Only Mode (`--readonly-ui`):** Expose a public live observability console for `bloodmist` clusters (`/` with `READ-ONLY UI` badge, `/api/overview`, `/api/endpoints`, `/api/traces`, `/api/logs/stream`) while rejecting unauthenticated writes (`403` if no `ingest_token` is set, `401` on invalid Bearer tokens).
-- **Embedded `blood-web` Dashboard & `--top` TUI:** Services + HDR Endpoints table, interactive **Distributed Trace Waterfall** viewer, Metrics, correlated Logs + SSE stream, Monitors & Alerts, Federation view, `bloodhound query`, and live `bloodhound --top`.
+- **Fail-Closed Public Read-Only Mode (`--readonly-ui`) & `--base-path`:** Expose a public live observability console behind `bloodbal`/`bloodmist` (e.g. `--readonly-ui --base-path /observability`) with `READ-ONLY UI` badge, 30s idle/slowloris eviction, `/api/federation` auth redaction, `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY`, and strict `403`/`401` write gating on `POST /v1/*` and `POST /api/snapshot`.
+- **Embedded `blood-web` Dashboard & `--top` TUI:** Services + pure-SVG HDR latency bars + Endpoints table, indented parent→child **Distributed Trace Waterfall** with clickable span attributes inspector, Metrics, Logs with live `EventSource` SSE streaming toggle, Monitors & Alerts, `bloodhound query`, and live `bloodhound --top`.
+
+## Measured Performance (`bloodwrk`, Apple Silicon, `--opt 3 --lto thin`)
+
+| Workload | Throughput | P50 / P95 Latency | Notes |
+|---|---:|---:|---|
+| `GET /health` (`c=8, t=2`) | **46,151 req/s** | `147 µs` / `299 µs` | `337 µs` P99, 0 errors |
+| `POST /v1/traces` (`c=4, t=2`, 1 span/req) | **3,981 req/s** | `145 µs` / `267 µs` | Live `bsqlite` WAL commit per request, 0 errors |
 
 ## Quickstart
 
@@ -25,20 +32,24 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 # 2. Run single-binary observability server on http://127.0.0.1:4318
 ./target/bloodhound server --config examples/bloodhound.toml
 
-# 3. Or run in public read-only UI mode for a Bloodmist cluster (with b4 cold archiving)
-./target/bloodhound server --listen 127.0.0.1:4318 --readonly-ui --ingest-token "$BH_TOKEN" \
+# 3. Or run in public read-only UI mode behind a reverse proxy (with b4 cold archiving)
+./target/bloodhound server --listen 127.0.0.1:4318 --base-path /observability \
+  --readonly-ui --ingest-token "$BH_TOKEN" \
   --b4 http://127.0.0.1:9000 --b4-bucket bloodhound-snapshots --snapshot-interval-sec 300
 
-# 4. Point any Bloodstack service (or any OTel SDK) at bloodhound
+# 4. Restore the latest BLAKE3-verified cold snapshot from b4
+./target/bloodhound restore --b4 http://127.0.0.1:9000 --b4-bucket bloodhound-snapshots \
+  --b4-access-key b4admin --b4-secret-key b4secret --data ./restored_data
+
+# 5. Point any Bloodstack service (or any OTel SDK) at bloodhound
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
   ./target/bloodmist --config config/workers.toml --port 8080
 
-# 5. Open http://127.0.0.1:4318/ or inspect from the terminal:
+# 6. Open http://127.0.0.1:4318/ or inspect from the terminal:
 ./target/bloodhound --top --target 127.0.0.1:4318
 ./target/bloodhound query endpoints --target 127.0.0.1:4318
 
-# 6. Run the 11-part E2E observability probe
-#    (OTLP traces/waterfall, HDR percentiles, Prom scrape, logs, webhooks, H2, b4 SigV4, HTTPS TLS 1.3, Ed25519 mTLS federation, readonly-ui)
+# 7. Run the 12-part E2E observability probe
 python3 tools/bloodhound_probe.py ./target/bloodhound
 ```
 

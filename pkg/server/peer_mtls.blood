@@ -281,22 +281,42 @@ pub fn https_exchange_raw(
     extra_headers: str,
     body: [u8],
     opts: TlsClientOpts,
-) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
-    let .Some(addr) = parse_socket_addr(host, port) else {
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "cannot resolve host: ${host}" }
+) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let raw = https_exchange_raw_bytes(host, port, method, path, extra_headers, body, opts)
+    SimpleHttpResp {
+        ok: raw.ok,
+        status: raw.status,
+        body: std.text.from_utf8_lossy(raw.body.view_of()),
+        error: raw.error,
+    }
+}
+
+/// Executes an HTTPS (AWS-LC TLS 1.3) HTTP/1.1 request returning exact raw bytes, optionally completing
+/// `MTLS1`/`AUTH1`/`OK` Ed25519 Peer mTLS mutual authentication when `opts.cert_path` & `opts.key_path` are set.
+pub fn https_exchange_raw_bytes(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    extra_headers: str,
+    body: [u8],
+    opts: TlsClientOpts,
+) -> RawHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let .Some(addr) = resolve_socket_addr(host, port) else {
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "cannot resolve host: ${host}" }
     }
     let .Some(roots) = load_client_trust_store(opts.ca_path) else {
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "failed to load TLS trust store" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "failed to load TLS trust store" }
     }
     let .Some(seed) = random_seed32() else {
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "RNG failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "RNG failed" }
     }
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?)
     } catch { e => .Err(e) }
     let fd = match move fd_res {
         .Ok(f) => move f
-        .Err(_) => return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS connect failed" }
+        .Err(_) => return RawHttpResp { ok: false, status: 0i64, body: [], error: "TLS connect failed" }
     }
     defer { std.sys.Net.close_quiet(move fd) }
 
@@ -318,7 +338,7 @@ pub fn https_exchange_raw(
     } catch { e => .Err(e) }
     std.sync.Shared.release(move shared_roots)
     let .Ok(conn) = move conn_res else {
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS client init failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "TLS client init failed" }
     }
 
     let established = loop {
@@ -344,16 +364,16 @@ pub fn https_exchange_raw(
     }
     if !established {
         tls.Tls.close(move conn)
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS 1.3 handshake failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "TLS 1.3 handshake failed" }
     }
 
     // Optional Ed25519 Peer mTLS 1.3 challenge-response (`MTLS1` -> `AUTH1` -> `OK`)
     if !opts.cert_path.is_empty() && !opts.key_path.is_empty() {
         let cert_pem = try { std.sys.Fs.read(opts.cert_path)? } catch {
-            std.sys.IoError { .. } => { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "cannot read peer_cert" } }
+            std.sys.IoError { .. } => { tls.Tls.close(move conn); return RawHttpResp { ok: false, status: 0i64, body: [], error: "cannot read peer_cert" } }
         }
         let key_pem = try { std.sys.Fs.read(opts.key_path)? } catch {
-            std.sys.IoError { .. } => { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "cannot read peer_key" } }
+            std.sys.IoError { .. } => { tls.Tls.close(move conn); return RawHttpResp { ok: false, status: 0i64, body: [], error: "cannot read peer_key" } }
         }
         let ed25519_sk_opt = parse_ed25519_sk_from_pem(key_pem)
         let empty_names: Vec<str> = []
@@ -364,7 +384,7 @@ pub fn https_exchange_raw(
         let .Ok(cid) = move cid_res else {
             if move ed25519_sk_opt is .Some(sk) { sk.wipe() }
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "invalid peer_cert/peer_key" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "invalid peer_cert/peer_key" }
         }
         defer {
             cid.wipe()
@@ -372,27 +392,27 @@ pub fn https_exchange_raw(
         }
         if cid.chain.is_empty() {
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "empty peer cert chain" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "empty peer cert chain" }
         }
         let .Some(chal) = tls_client_read_line(fd, conn, mut wire_rx, mut plain_rx, mut wire_tx) else {
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "missing MTLS1 challenge" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "missing MTLS1 challenge" }
         }
         if !chal.starts_with("MTLS1 ") {
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "unexpected peer challenge" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "unexpected peer challenge" }
         }
         let cb = std.bytes.of_str(chal)
         let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
         let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
         let sig: Vec<u8> = if ed25519_sk_opt is .Some(ed_sk) {
             let sres: Result<crypto.ed25519.Signature, crypto.Error> = try { .Ok(ed_sk.sign(transcript)?) } catch { e => .Err(e) }
-            let .Ok(esig) = sres else { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "ed25519 sign failed" } }
+            let .Ok(esig) = sres else { tls.Tls.close(move conn); return RawHttpResp { ok: false, status: 0i64, body: [], error: "ed25519 sign failed" } }
             let s64 = esig.to_bytes()
             vec_from_slice(s64[0u64..64u64])
         } else {
             let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(cid.key.sign(transcript)?) } catch { e => .Err(e) }
-            let .Ok(s) = sig_res else { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "peer sign failed" } }
+            let .Ok(s) = sig_res else { tls.Tls.close(move conn); return RawHttpResp { ok: false, status: 0i64, body: [], error: "peer sign failed" } }
             s
         }
         let leaf_der = cid.chain[0].view_of()
@@ -402,15 +422,15 @@ pub fn https_exchange_raw(
         auth_buf.push_bytes(sig.view_of())
         if !tls_client_seal_all(conn, auth_buf.view_of(), mut wire_tx) || !tls_client_send_buf(fd, mut wire_tx) {
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "failed sending AUTH1" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "failed sending AUTH1" }
         }
         let .Some(ok_line) = tls_client_read_line(fd, conn, mut wire_rx, mut plain_rx, mut wire_tx) else {
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "peer rejected mTLS auth" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "peer rejected mTLS auth" }
         }
         if ok_line.trim() != "OK" {
             tls.Tls.close(move conn)
-            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "peer mTLS auth denied" }
+            return RawHttpResp { ok: false, status: 0i64, body: [], error: "peer mTLS auth denied" }
         }
     }
 
@@ -421,21 +441,21 @@ pub fn https_exchange_raw(
     }
     if !tls_client_seal_all(conn, std.bytes.of_str(head), mut wire_tx) {
         tls.Tls.close(move conn)
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS write head failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "TLS write head failed" }
     }
     if !body.is_empty() && !tls_client_seal_all(conn, body, mut wire_tx) {
         tls.Tls.close(move conn)
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS write body failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "TLS write body failed" }
     }
     if !tls_client_send_buf(fd, mut wire_tx) {
         tls.Tls.close(move conn)
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS socket flush failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "TLS socket flush failed" }
     }
 
     let done = false
-    let max_bytes = 524_288u64
+    let max_bytes = 33_554_432u64
     while !done && plain_rx.len() < max_bytes {
-        let n = try { std.sys.Net.recv_upto(fd, mut wire_rx, 8192u64)? } catch { std.sys.IoError { .. } => break }
+        let n = try { std.sys.Net.recv_upto(fd, mut wire_rx, 16_384u64)? } catch { std.sys.IoError { .. } => break }
         if n == 0u64 { break }
         let rx_v = vec_from_slice(wire_rx.view_of())
         let plain_v: Vec<u8> = []
@@ -468,14 +488,14 @@ pub fn https_exchange_raw(
         let _ = tls_client_send_buf(fd, mut wire_tx)
     }
 
-    parse_http_response_bytes(plain_rx.view_of())
+    parse_raw_http_response_bytes(plain_rx.view_of())
 }
 
 /// Queries all configured `federation_peers` (`/api/overview`) over Ed25519 Peer mTLS 1.3
 /// (when `peer_ca`+`peer_cert`+`peer_key` are configured) or HTTPS/HTTP, returning a fleet JSON rollup.
 pub fn query_federation_json(
     cfg: bhconfig.Config,
-) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let mtls_active = !cfg.peer_ca.is_empty() && !cfg.peer_cert.is_empty() && !cfg.peer_key.is_empty()
     let out = std.bytes.Bytes.new()
     out.push_str("{\"mtls\":${mtls_active},\"peers\":[")

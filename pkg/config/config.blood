@@ -28,6 +28,7 @@ pub struct AlertRule {
 
 pub struct Config {
     pub listen: str
+    pub base_path: str
     pub data_dir: str
     pub ingest_token: str
     pub readonly_ui: bool
@@ -55,6 +56,7 @@ pub struct Config {
 pub fn Config.defaults() -> Config {
     Config {
         listen: "127.0.0.1:4318",
+        base_path: "",
         data_dir: "./bloodhound_data",
         ingest_token: "",
         readonly_ui: false,
@@ -149,8 +151,20 @@ priv fn entries_str_list(es: Vec<toml.Entry>, key: str) -> Vec<str> {
     out
 }
 
+pub fn normalize_base_path(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || s == "/" { return "" }
+    let b = std.bytes.of_str(s)
+    let end = b.len()
+    while end > 0u64 && b[end - 1u64] == 47u8 { end = end - 1u64 }
+    if end == 0u64 { return "" }
+    let trimmed = std.text.from_utf8_lossy(b[0u64..end])
+    if trimmed.starts_with("/") { trimmed } else { "/${trimmed}" }
+}
+
 priv fn apply_server_entries(mut cfg: Config, es: Vec<toml.Entry>) {
     cfg.listen = entries_str(es, "listen", cfg.listen)
+    cfg.base_path = normalize_base_path(entries_str(es, "base_path", cfg.base_path))
     cfg.data_dir = entries_str(es, "data_dir", cfg.data_dir)
     cfg.ingest_token = entries_str(es, "ingest_token", cfg.ingest_token)
     cfg.readonly_ui = entries_bool(es, "readonly_ui", cfg.readonly_ui)

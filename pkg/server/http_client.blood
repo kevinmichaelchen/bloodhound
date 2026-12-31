@@ -1,11 +1,18 @@
-/// HTTP/1.1 & HTTPS (AWS-LC TLS 1.3) client helper for Prometheus scraping,
-/// synthetic health checks, alert webhooks, and `b4` cold snapshot uploads.
+/// HTTP/1.1 & HTTPS (AWS-LC TLS 1.3) client helper with real `std.sys.Dns` resolution
+/// for Prometheus scraping, synthetic health checks, alert webhooks, and `b4` snapshot sync.
 namespace bhserver
 
 pub struct SimpleHttpResp {
     pub ok: bool
     pub status: i64
     pub body: str
+    pub error: str
+}
+
+pub struct RawHttpResp {
+    pub ok: bool
+    pub status: i64
+    pub body: Vec<u8>
     pub error: str
 }
 
@@ -51,9 +58,33 @@ pub fn parse_url(url: str) -> Option<ParsedUrl> {
     }
 }
 
-priv fn parse_socket_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
-    let h = if host == "localhost" { "127.0.0.1" } else { host }
-    try { .Some(std.sys.SocketAddr.parse_ip(h, port)?) } catch { std.Malformed { .. } => .None }
+priv fn parse_socket_addr_ip(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    let ip_res = try std.sys.IpAddr.parse(host)
+    match ip_res {
+        .Ok(ip) => .Some(std.sys.SocketAddr.from_ip(ip, port))
+        .Err(_) => .None
+    }
+}
+
+/// Resolves an IP literal, `localhost`, or DNS hostname via `std.sys.Dns.resolve`.
+pub fn resolve_socket_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if parse_socket_addr_ip(host, port) is .Some(addr) {
+        return .Some(addr)
+    }
+    let resolved = try std.sys.Dns.resolve(host)
+    match move resolved {
+        .Ok(ips) => {
+            for i in 0u64..ips.len() {
+                let parsed_ip = try std.sys.IpAddr.parse(ips[i])
+                if parsed_ip is .Ok(ip) {
+                    return .Some(std.sys.SocketAddr.from_ip(ip, port))
+                }
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
 }
 
 priv fn find_header_end(buf: [u8]) -> Option<u64> {
@@ -66,31 +97,54 @@ priv fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-/// Performs a bounded HTTP/1.1 or HTTPS (AWS-LC TLS 1.3) request with optional extra headers & CA bundle.
-pub fn http_exchange_raw(
+priv fn parse_raw_http_response_bytes(raw: [u8]) -> RawHttpResp {
+    let .Some(hend) = find_header_end(raw) else {
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "malformed HTTP response" }
+    }
+    let head = std.text.from_utf8_lossy(raw[0u64..hend])
+    let first_line = head.split("\r\n")[0]
+    let fparts = first_line.split(" ")
+    if fparts.len() < 2u64 {
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "missing status code" }
+    }
+    let code = try { std.num.parse_i64(fparts[1])? } catch {
+        std.Malformed { .. } => 0i64
+        std.Overflow { .. } => 0i64
+    }
+    let body_start = hend + 4u64
+    let rbody: Vec<u8> = if body_start < raw.len() {
+        vec_from_slice(raw[body_start..raw.len()])
+    } else {
+        []
+    }
+    RawHttpResp { ok: code >= 200i64 && code < 300i64, status: code, body: move rbody, error: "" }
+}
+
+/// Performs a bounded HTTP/1.1 or HTTPS (AWS-LC TLS 1.3) request returning exact binary response bytes.
+pub fn http_exchange_raw_bytes(
     method: str,
     url: str,
     extra_headers: str,
     body: [u8],
     ca_path: str,
     sni_override: str,
-) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> RawHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let .Some(u) = parse_url(url) else {
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "unsupported URL (expected http:// or https://)" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "unsupported URL (expected http:// or https://)" }
     }
     if u.is_https {
         let topts = TlsClientOpts { ca_path: ca_path.clone(), cert_path: "", key_path: "", sni_override: sni_override.clone() }
-        return https_exchange_raw(u.host, u.port, method, u.path, extra_headers, body, topts)
+        return https_exchange_raw_bytes(u.host, u.port, method, u.path, extra_headers, body, topts)
     }
-    let .Some(addr) = parse_socket_addr(u.host, u.port) else {
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "non-IP host not supported in minimal client: ${u.host}" }
+    let .Some(addr) = resolve_socket_addr(u.host, u.port) else {
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "DNS resolution failed for host: ${u.host}" }
     }
     let sock_res: Result<std.os.Fd, std.sys.IoError> = try {
         .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?)
     } catch { e => .Err(e) }
     let sock = match move sock_res {
         .Ok(fd) => move fd
-        .Err(_) => return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "connect failed" }
+        .Err(_) => return RawHttpResp { ok: false, status: 0i64, body: [], error: "connect failed" }
     }
 
     let req = std.bytes.Bytes.new()
@@ -114,22 +168,42 @@ pub fn http_exchange_raw(
 
     if !sent {
         std.sys.Net.close_quiet(move sock)
-        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "write failed" }
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "write failed" }
     }
 
     let rx = std.bytes.Bytes.new()
-    let max_bytes = 524_288u64
+    let max_bytes = 33_554_432u64
     let done = false
     while !done && rx.len() < max_bytes {
-        let n_opt: Option<u64> = try { .Some(std.sys.Net.recv_upto(sock, mut rx, 4096u64)?) } catch { std.sys.IoError { .. } => .None }
+        let n_opt: Option<u64> = try { .Some(std.sys.Net.recv_upto(sock, mut rx, 16_384u64)?) } catch { std.sys.IoError { .. } => .None }
         match n_opt {
-            .Some(n) if n > 0u64 => {}
+            .Some(n) if n > 0u64 => {
+                if h1_response_complete(rx.view_of()) { break }
+            }
             _ => done = true
         }
     }
     std.sys.Net.close_quiet(move sock)
 
-    parse_http_response_bytes(rx.view_of())
+    parse_raw_http_response_bytes(rx.view_of())
+}
+
+/// Performs a bounded HTTP/1.1 or HTTPS (AWS-LC TLS 1.3) request returning UTF-8 text body.
+pub fn http_exchange_raw(
+    method: str,
+    url: str,
+    extra_headers: str,
+    body: [u8],
+    ca_path: str,
+    sni_override: str,
+) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let raw = http_exchange_raw_bytes(method, url, extra_headers, body, ca_path, sni_override)
+    SimpleHttpResp {
+        ok: raw.ok,
+        status: raw.status,
+        body: std.text.from_utf8_lossy(raw.body.view_of()),
+        error: raw.error,
+    }
 }
 
 /// Convenience HTTP/HTTPS request helper for JSON payloads and CLI queries.
@@ -137,7 +211,7 @@ pub fn http_request(
     method: str,
     url: str,
     body: str,
-) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let bb = std.bytes.of_str(body)
     let hdr = if !body.is_empty() { "Content-Type: application/json\r\n" } else { "" }
     http_exchange_raw(method, url, hdr, bb, "", "")

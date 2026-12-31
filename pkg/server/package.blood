@@ -2,7 +2,7 @@
 /// Prometheus scraper, synthetic monitor runner, webhook dispatcher, SSE log tail, and embedded `blood-web` UI.
 Package {
     name: "bhserver"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "."
     deps: [
         Dep { name: "otlp", caps: [] }

@@ -112,7 +112,7 @@ pub fn upload_b4_snapshot(
     cfg: bhconfig.Config,
     mut store: bhstore.Store,
     now_ms: i64,
-) -> SnapshotUploadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> SnapshotUploadResult needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if cfg.b4_endpoint.is_empty() || cfg.b4_bucket.is_empty() {
         return SnapshotUploadResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, error: "b4 endpoint/bucket not configured" }
     }
@@ -168,4 +168,103 @@ pub fn upload_b4_snapshot(
 
     store.record_snapshot(now_ms, key, b3_hex)
     SnapshotUploadResult { ok: true, key, blake3_hex: b3_hex, bytes: data.len(), error: "" }
+}
+
+priv fn extract_json_str_field(json_text: str, field: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_text))
+    let res: Result<str, std.json.Bad> = try {
+        if !(cur.kind()? is .Object) { return "" }
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let fv = f.value
+            if k == field && (fv.kind()? is .Str) {
+                return fv.as_str()?
+            }
+        }
+        .Ok("")
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub struct SnapshotRestoreResult {
+    pub ok: bool
+    pub key: str
+    pub blake3_hex: str
+    pub bytes: u64
+    pub dest_path: str
+    pub error: str
+}
+
+/// Downloads a cold `.sqlite` snapshot from `b4` via AWS-LC SigV4, verifies SQLite 3 magic
+/// and BLAKE3-128 integrity digest (when `latest.json` is used), and writes `<data_dir>/bloodhound.sqlite`.
+pub fn restore_b4_snapshot(
+    cfg: bhconfig.Config,
+    key_override: str,
+) -> SnapshotRestoreResult needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    if cfg.b4_endpoint.is_empty() || cfg.b4_bucket.is_empty() {
+        return SnapshotRestoreResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, dest_path: "", error: "b4 endpoint and bucket are required" }
+    }
+    let base = normalize_b4_base(cfg.b4_endpoint)
+    let .Some(parsed) = parse_url(base) else {
+        return SnapshotRestoreResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, dest_path: "", error: "invalid b4 endpoint URL" }
+    }
+    let host_hdr = "${parsed.host}:${parsed.port}"
+    let ca_file = if !cfg.ca_cert.is_empty() { cfg.ca_cert } else { cfg.peer_ca }
+    let ak = if cfg.b4_access_key.is_empty() { "bloodhound" } else { cfg.b4_access_key }
+    let sk = if cfg.b4_secret_key.is_empty() { "bloodhound" } else { cfg.b4_secret_key }
+    let empty: [u8; 0] = []
+
+    let key = key_override.clone()
+    let expected_b3 = ""
+    if key.is_empty() {
+        let man_path = "/${cfg.b4_bucket}/latest.json"
+        let man_req = SigV4Req { host_hdr: host_hdr.clone(), method: "GET", path: man_path.clone(), access_key: ak.clone(), secret_key: sk.clone() }
+        let .Some(mhdr) = b4_sigv4_headers(man_req, empty) else {
+            return SnapshotRestoreResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, dest_path: "", error: "sigv4 signing failed" }
+        }
+        let mresp = http_exchange_raw("GET", "${base}${man_path}", mhdr, empty, ca_file, cfg.peer_sni)
+        if !mresp.ok {
+            return SnapshotRestoreResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, dest_path: "", error: "failed fetching latest.json (status=${mresp.status}): ${mresp.error}" }
+        }
+        key = extract_json_str_field(mresp.body, "key")
+        expected_b3 = extract_json_str_field(mresp.body, "blake3")
+        if key.is_empty() {
+            return SnapshotRestoreResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, dest_path: "", error: "latest.json missing snapshot key" }
+        }
+    }
+
+    let obj_path = "/${cfg.b4_bucket}/${key}"
+    let obj_req = SigV4Req { host_hdr, method: "GET", path: obj_path.clone(), access_key: ak.clone(), secret_key: sk.clone() }
+    let .Some(ohdr) = b4_sigv4_headers(obj_req, empty) else {
+        return SnapshotRestoreResult { ok: false, key, blake3_hex: "", bytes: 0u64, dest_path: "", error: "sigv4 signing failed" }
+    }
+    let dl = http_exchange_raw_bytes("GET", "${base}${obj_path}", ohdr, empty, ca_file, cfg.peer_sni)
+    if !dl.ok {
+        return SnapshotRestoreResult { ok: false, key, blake3_hex: "", bytes: 0u64, dest_path: "", error: "b4 GET failed (status=${dl.status}): ${dl.error}" }
+    }
+    let magic = std.bytes.of_str("SQLite format 3\0")
+    if dl.body.len() < 16u64 || !std.bytes.eq(dl.body.view_of()[0u64..16u64], magic) {
+        return SnapshotRestoreResult { ok: false, key, blake3_hex: "", bytes: dl.body.len(), dest_path: "", error: "downloaded snapshot failed SQLite 3 magic header check" }
+    }
+    let digest = std.hash.blake3(dl.body.view_of())
+    let actual_b3 = to_hex_lower(digest[0u64..16u64])
+    if !expected_b3.is_empty() && actual_b3 != expected_b3 {
+        return SnapshotRestoreResult { ok: false, key, blake3_hex: actual_b3, bytes: dl.body.len(), dest_path: "", error: "BLAKE3 mismatch: expected ${expected_b3}, got ${actual_b3}" }
+    }
+
+    if !cfg.data_dir.is_empty() && cfg.data_dir != "." {
+        let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let dest = "${cfg.data_dir}/bloodhound.sqlite"
+    let _ = try { std.sys.Fs.remove("${dest}-wal")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove("${dest}-shm")?; true } catch { std.sys.IoError { .. } => false }
+    let body_len = dl.body.len()
+    let wrote = try { std.sys.Fs.write(dest, dl.body)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return SnapshotRestoreResult { ok: false, key, blake3_hex: actual_b3, bytes: body_len, dest_path: dest, error: "failed writing ${dest}" }
+    }
+    SnapshotRestoreResult { ok: true, key, blake3_hex: actual_b3, bytes: body_len, dest_path: dest, error: "" }
 }

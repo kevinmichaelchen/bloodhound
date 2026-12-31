@@ -259,6 +259,18 @@ def main():
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+            def do_GET(self):
+                if self.path not in b4_objects:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = b4_objects[self.path]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
         b4_srv = http.server.ThreadingHTTPServer(("127.0.0.1", b4_port), B4Handler)
         threading.Thread(target=b4_srv.serve_forever, daemon=True).start()
         servers.append(b4_srv)
@@ -344,14 +356,14 @@ def main():
         )
         procs.append(proc)
         assert wait_ready(bh_port), "bloodhound failed to start"
-        print("[PASS] 1/11 bloodhound /health ready")
+        print("[PASS] 1/12 bloodhound /health ready")
 
         # Probe 2: Embedded blood-web dashboard HTML & JS
         st_html, html = http_req(bh_port, "GET", "/")
         st_js, js = http_req(bh_port, "GET", "/app.js")
         assert st_html == 200 and "bloodhound" in html and "HDR Latency Percentiles" in html and "Federation" in html
         assert st_js == 200 and "/api/endpoints" in js and "/api/federation" in js
-        print("[PASS] 2/11 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
+        print("[PASS] 2/12 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
 
         # Probe 3: OTLP trace ingest, Bearer auth, Golden Signals, waterfall & HDR P50/P95/P99
         now_ns = int(time.time() * 1_000_000_000)
@@ -413,7 +425,7 @@ def main():
         assert st_ep == 200 and len(ep["endpoints"]) == 1
         assert ep["endpoints"][0]["endpoint"] == "GET /api/counter"
         assert 1950 <= ep["endpoints"][0]["p99_us"] <= 2000
-        print("[PASS] 3/11 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
+        print("[PASS] 3/12 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
 
         # Probe 4: Logs + trace correlation
         ndjson = json.dumps({"service": "petard", "level": "INFO", "msg": "vm restored in 9us", "trace_id": tid}) + "\n"
@@ -422,7 +434,7 @@ def main():
         st_lq, lq_body = http_req(bh_port, "GET", f"/api/logs?trace_id={tid}")
         lq = json.loads(lq_body)
         assert st_lq == 200 and len(lq["logs"]) == 1 and lq["logs"][0]["trace_id"] == tid
-        print("[PASS] 4/11 Log ingest & trace_id correlation verified")
+        print("[PASS] 4/12 Log ingest & trace_id correlation verified")
 
         # Probe 5: HTTP Prometheus scraping + self-/metrics HDR quantile exposition
         scraped = False
@@ -436,7 +448,7 @@ def main():
         st_pm, pm = http_req(bh_port, "GET", "/metrics")
         assert st_pm == 200 and "bloodhound_spans_ingested_total 21" in pm
         assert 'bloodhound_service_latency_us{service="bloodbal",quantile="0.99"}' in pm, pm
-        print("[PASS] 5/11 Prometheus scraping & self-/metrics HDR exposition verified")
+        print("[PASS] 5/12 Prometheus scraping & self-/metrics HDR exposition verified")
 
         # Probe 6: Synthetic monitor UP -> DOWN (webhook FIRING) -> RECOVERED (webhook RESOLVED)
         target_state["healthy"] = False
@@ -452,7 +464,7 @@ def main():
                 break
             time.sleep(0.25)
         assert any(w.get("state") == "resolved" for w in webhooks), f"missing resolved webhook: {webhooks}"
-        print("[PASS] 6/11 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
+        print("[PASS] 6/12 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
 
         # Probe 7: HTTP/2 h2c check
         h2 = subprocess.run(
@@ -460,7 +472,7 @@ def main():
             capture_output=True, text=True, timeout=5,
         )
         assert h2.returncode == 0 and "HTTP/2 200" in h2.stdout and '"http2":true' in h2.stdout, h2.stdout
-        print("[PASS] 7/11 HTTP/2 h2c prior-knowledge verified")
+        print("[PASS] 7/12 HTTP/2 h2c prior-knowledge verified")
 
         # Probe 8: b4 (4+2 RS) cold snapshot upload via AWS-LC SigV4 + BLAKE3 + valid SQLite 3 header
         st_sn_unauth, _ = http_req(bh_port, "POST", "/api/snapshot")
@@ -477,7 +489,7 @@ def main():
         assert "/bh-cold-archive/latest.json" in b4_objects
         man = json.loads(b4_objects["/bh-cold-archive/latest.json"].decode("utf-8"))
         assert man["key"] == sn["key"] and man["spans"] == 21
-        print("[PASS] 8/11 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
+        print("[PASS] 8/12 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
 
         # Probe 9: Real HTTPS (AWS-LC TLS 1.3) scraping & synthetic monitor verified
         tls_scraped = False
@@ -492,7 +504,7 @@ def main():
         mons = json.loads(mon_body)["monitors"]
         tls_mon = [m for m in mons if m["name"] == "tls-health"][0]
         assert tls_mon["state"] == "ok" and tls_mon["last_status"] == 200, tls_mon
-        print("[PASS] 9/11 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
+        print("[PASS] 9/12 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
 
         # Probe 10: 2-node Ed25519 Peer mTLS 1.3 Federation (unauthenticated rejected, Peer A -> Peer B succeeds)
         # First confirm a raw HTTPS client without MTLS1/AUTH1 proof cannot reach Peer B's /health
@@ -510,22 +522,35 @@ def main():
         fed = json.loads(fed_body)
         assert st_fed == 200 and fed["mtls"] is True and len(fed["peers"]) == 1, fed
         assert fed["peers"][0]["ok"] is True and fed["peers"][0]["status"] == 200 and "overview" in fed["peers"][0], fed
-        print("[PASS] 10/11 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
+        print("[PASS] 10/12 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
 
-        # Probe 11: Public --readonly-ui fail-closed mode (no token -> 403; with token -> 401/200)
+        # Probe 11: Public --readonly-ui fail-closed mode + /api/federation redaction + --base-path + security headers
         ro1_port = free_port()
         ro1_proc = subprocess.Popen(
-            [bin_path, "server", "--listen", f"127.0.0.1:{ro1_port}", "--data", os.path.join(tmp, "ro1"), "--readonly-ui"],
+            [bin_path, "server", "--listen", f"127.0.0.1:{ro1_port}", "--data", os.path.join(tmp, "ro1"),
+             "--readonly-ui", "--base-path", "/observability"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
         )
         procs.append(ro1_proc)
         assert wait_ready(ro1_port), "readonly-ui (no token) failed to start"
-        st_rh, rh_html = http_req(ro1_port, "GET", "/")
-        assert st_rh == 200 and "READ-ONLY UI" in rh_html
-        st_rhealth, rhealth = http_req(ro1_port, "GET", "/health")
-        assert st_rhealth == 200 and '"readonly_ui":true' in rhealth
+        st_rh, rh_html = http_req(ro1_port, "GET", "/observability")
+        assert st_rh == 200 and "READ-ONLY UI" in rh_html and 'window.__BH_BASE__="/observability"' in rh_html
+        st_rjs, rjs = http_req(ro1_port, "GET", "/observability/app.js")
+        assert st_rjs == 200 and "EventSource" in rjs and "orderSpanTree" in rjs
+        st_rhealth, rhealth = http_req(ro1_port, "GET", "/observability/health")
+        assert st_rhealth == 200 and '"readonly_ui":true' in rhealth and '"base_path":"/observability"' in rhealth
         st_w403, _ = http_req(ro1_port, "POST", "/v1/traces", otlp_payload)
         assert st_w403 == 403, f"expected 403 fail-closed when --readonly-ui has no ingest_token, got {st_w403}"
+        st_fed403, _ = http_req(ro1_port, "GET", "/api/federation")
+        assert st_fed403 == 403, f"expected 403 on /api/federation in --readonly-ui without token, got {st_fed403}"
+        # Check security headers on response
+        hc = http.client.HTTPConnection("127.0.0.1", ro1_port, timeout=5.0)
+        hc.request("GET", "/observability/health")
+        hresp = hc.getresponse()
+        hresp.read()
+        assert hresp.getheader("X-Content-Type-Options") == "nosniff"
+        assert hresp.getheader("X-Frame-Options") == "DENY"
+        hc.close()
 
         ro2_port = free_port()
         ro2_proc = subprocess.Popen(
@@ -537,13 +562,42 @@ def main():
         assert wait_ready(ro2_port), "readonly-ui (with token) failed to start"
         st_w401, _ = http_req(ro2_port, "POST", "/v1/traces", otlp_payload)
         assert st_w401 == 401
+        st_fed401, _ = http_req(ro2_port, "GET", "/api/federation")
+        assert st_fed401 == 401
         st_w200, _ = http_req(ro2_port, "POST", "/v1/traces", otlp_payload, {"Authorization": "Bearer ro-tok"})
         assert st_w200 == 200
         st_pub_ep, _ = http_req(ro2_port, "GET", "/api/endpoints")
         assert st_pub_ep == 200
-        print("[PASS] 11/11 Public --readonly-ui fail-closed mode (403/401 write gating + public reads) verified")
+        print("[PASS] 11/12 Public --readonly-ui fail-closed, --base-path /observability, /api/federation redaction & security headers verified")
 
-        print("Summary: 11/11 Bloodhound v0.1.1 E2E observability probes passed!")
+        # Probe 12: Full b4 cold archive restore CLI (`bloodhound restore --b4 ...`) -> restart -> verify 21 spans + HDR survive!
+        restored_dir = os.path.join(tmp, "restored_data")
+        rst = subprocess.run(
+            [
+                bin_path, "restore",
+                "--b4", f"http://localhost:{b4_port}",
+                "--b4-bucket", "bh-cold-archive",
+                "--b4-access-key", "b4ak",
+                "--b4-secret-key", "b4sk",
+                "--data", restored_dir,
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert rst.returncode == 0 and sn["blake3"] in rst.stdout, (rst.returncode, rst.stdout, rst.stderr)
+        rst_port = free_port()
+        rst_proc = subprocess.Popen(
+            [bin_path, "server", "--listen", f"127.0.0.1:{rst_port}", "--data", restored_dir],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        procs.append(rst_proc)
+        assert wait_ready(rst_port), "restored bloodhound failed to start"
+        st_rov, rov_body = http_req(rst_port, "GET", "/api/overview")
+        rov = json.loads(rov_body)
+        r_bb = [s for s in rov["services"] if s["service"] == "bloodbal"][0]
+        assert st_rov == 200 and r_bb["spans"] == 20 and 1950 <= r_bb["p99_us"] <= 2000, rov
+        print("[PASS] 12/12 b4 cold archive restore CLI (BLAKE3 verified + DNS localhost + full HDR persistence) verified")
+
+        print("Summary: 12/12 Bloodhound v0.1.2 E2E observability probes passed!")
     finally:
         for p in procs:
             stop_proc(p)

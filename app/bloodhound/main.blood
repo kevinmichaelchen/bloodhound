@@ -35,19 +35,22 @@ priv fn split_csv(s: str) -> Vec<str> {
 priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("bloodhound ${otlp.BLOODHOUND_VERSION} — Pure-Blood Observability, Tracing, Metrics & Alerting")
     out_ln("Usage:")
-    out_ln("  bloodhound server [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--data ./bloodhound_data]")
-    out_ln("                    [--ingest-token TOK] [--readonly-ui] [--tls-cert cert.pem --tls-key key.pem]")
-    out_ln("                    [--ca-cert ca.pem] [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
-    out_ln("                    [--federation-peers h1:p1,h2:p2] [--b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots]")
-    out_ln("                    [--b4-access-key AK --b4-secret-key SK --snapshot-interval-sec 300]")
-    out_ln("                    [--retention-hours 24] [--max-rows 50000] [--webhook-url http://...]")
-    out_ln("  bloodhound query  <overview|endpoints|traces|metrics|logs|monitors|alerts|federation> [--target 127.0.0.1:4318]")
-    out_ln("  bloodhound --top  [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound server  [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--base-path /observability]")
+    out_ln("                     [--data ./bloodhound_data] [--ingest-token TOK] [--readonly-ui]")
+    out_ln("                     [--tls-cert cert.pem --tls-key key.pem] [--ca-cert ca.pem]")
+    out_ln("                     [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
+    out_ln("                     [--federation-peers h1:p1,h2:p2] [--b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots]")
+    out_ln("                     [--b4-access-key AK --b4-secret-key SK --snapshot-interval-sec 300]")
+    out_ln("                     [--retention-hours 24] [--max-rows 50000] [--webhook-url http://...]")
+    out_ln("  bloodhound restore [--config bloodhound.toml] --b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots")
+    out_ln("                     [--b4-access-key AK --b4-secret-key SK] [--key snap.sqlite] [--data ./bloodhound_data]")
+    out_ln("  bloodhound query   <overview|endpoints|traces|metrics|logs|monitors|alerts|federation> [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound --top   [--target 127.0.0.1:4318]")
     out_ln("  bloodhound --version")
 }
 
 pub fn main() -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
 } {
     provide {
         tls.awslc.Sys,
@@ -64,7 +67,7 @@ pub fn main() -> u8 needs {
 }
 
 priv fn run_main(args: Vec<str>) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
     tls.Tls, crypto.Crypto, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -117,7 +120,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         return 0u8
     }
 
-    if sub != "server" {
+    if sub != "server" && sub != "restore" {
         std.sys.Stdio.eprintln("bloodhound: unknown command '$sub'")
         print_usage()
         return 1u8
@@ -125,6 +128,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
 
     let cfg = bhconfig.Config.defaults()
     let cfg_path = ""
+    let restore_key = ""
     let i = 1u64
     while i < args.len() {
         if (args[i] == "--config" || args[i] == "-c") && i + 1u64 < args.len() {
@@ -148,6 +152,10 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let a = args[j]
         if (a == "--listen" || a == "-l") && j + 1u64 < args.len() {
             cfg.listen = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--base-path" && j + 1u64 < args.len() {
+            cfg.base_path = bhconfig.normalize_base_path(args[j + 1u64]); j = j + 2u64
+        } else if a == "--key" && j + 1u64 < args.len() {
+            restore_key = args[j + 1u64].clone(); j = j + 2u64
         } else if (a == "--data" || a == "-d") && j + 1u64 < args.len() {
             cfg.data_dir = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--ingest-token" && j + 1u64 < args.len() {
@@ -201,6 +209,16 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         } else {
             j = j + 1u64
         }
+    }
+
+    if sub == "restore" {
+        let r = bhserver.restore_b4_snapshot(cfg, restore_key)
+        if !r.ok {
+            std.sys.Stdio.eprintln("bloodhound restore failed: ${r.error}")
+            return 1u8
+        }
+        out_ln("restored ${r.key} (${r.bytes} bytes, blake3=${r.blake3_hex}) -> ${r.dest_path}")
+        return 0u8
     }
 
     bhserver.run(cfg)

@@ -13,7 +13,14 @@
 - [x] **HTTPS (`tls.Tls`) scraping & synthetic monitoring targets + Ed25519 Peer mTLS 1.3 federation** (`pkg/server/peer_mtls.blood`): TLS 1.3 client with custom `--ca-cert` support plus `MTLS1`/`AUTH1`/`OK` Ed25519 Peer mTLS server enforcement and `GET /api/federation` fleet rollup
 - [x] **Fail-closed public read-only observability mode (`--readonly-ui`)** for `bloodmist` clusters: public dashboard, Golden Signals, HDR percentiles, waterfalls, and SSE log tail with strict Bearer-token gating (`403`/`401`) on all write endpoints (`POST /v1/*`, `POST /api/snapshot`)
 
-## Future Ideas
-- [ ] OTLP/gRPC (protobuf over HTTP/2) receiver alongside OTLP/HTTP JSON
-- [ ] PromQL range-query subset & SVG sparkline charts in embedded `blood-web` UI
-- [ ] Cold snapshot restore CLI (`bloodhound restore --b4 ...`)
+## v0.1.2 — DNS Resolution, Cold Restore CLI, Public Hardening & UI Polish ✅
+- [x] **Real DNS resolution (`std.sys.Dns.resolve`)** in `pkg/server/http_client.blood` & `peer_mtls.blood` for scraping and monitoring real public hostnames (`https://demo.bloodstack.org/health`, etc.)
+- [x] **Cold archive restore CLI (`bloodhound restore --b4 ...`):** Downloads `latest.json` + `.sqlite` via AWS-LC SigV4, verifies SQLite 3 magic and BLAKE3-128 integrity digest fail-closed
+- [x] **Public `--readonly-ui` & reverse-proxy hardening:** `--base-path /observability` prefix routing, 30s idle/slowloris connection eviction, `/api/federation` auth redaction in `--readonly-ui`, and `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY` headers
+- [x] **Embedded UI polish:** Indented parent→child trace waterfall tree with clickable span attribute inspector, live `EventSource` SSE log streaming toggle, and pure-SVG P50/P95/P99 latency bars
+
+## Future Backlog
+- [ ] OTLP/gRPC (protobuf over HTTP/2 on `:4317`) receiver alongside OTLP/HTTP JSON (`:4318`)
+- [ ] PromQL range-query subset (`rate()`, `histogram_quantile()`, label matchers)
+- [ ] Native Blood-to-Wasm (`wasm32`) zero-JS dashboard island replacing the embedded ~6 KB client script
+- [ ] Multi-region `bloodhound` fleet alert correlation & PagerDuty/Slack native webhook templates
