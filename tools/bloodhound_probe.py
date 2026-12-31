@@ -81,6 +81,25 @@ def stop_proc(proc):
             pass
 
 
+def find_openssl() -> str:
+    for cand in (
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "openssl"
+
+
+OPENSSL_BIN = find_openssl()
+
+
+def run_ssl(args):
+    p = subprocess.run([OPENSSL_BIN] + args, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"{OPENSSL_BIN} {' '.join(args)} failed: {p.stderr}")
+
+
 def gen_ed25519_pki(cert_dir: str):
     """Generates a self-signed Ed25519 CA and two Ed25519 leaf certs (SAN=DNS:localhost)."""
     ca_key = os.path.join(cert_dir, "ca.key")
@@ -88,6 +107,8 @@ def gen_ed25519_pki(cert_dir: str):
     ext_cfg = os.path.join(cert_dir, "ext.cnf")
     with open(ext_cfg, "w") as f:
         f.write(
+            "[req]\ndistinguished_name = dn\nprompt = no\n"
+            "[dn]\nCN = bloodhound-test\n"
             "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
             "subjectKeyIdentifier=hash\n"
             "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
@@ -95,23 +116,21 @@ def gen_ed25519_pki(cert_dir: str):
             "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
             "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
         )
-    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", ca_key], check=True, capture_output=True)
-    subprocess.run(
-        ["openssl", "req", "-x509", "-new", "-key", ca_key, "-days", "2", "-subj", "/CN=bloodhound-test-ca",
-         "-extensions", "v3_ca", "-config", ext_cfg, "-out", ca_crt],
-        check=True, capture_output=True,
+    run_ssl(["genpkey", "-algorithm", "ED25519", "-out", ca_key])
+    run_ssl(
+        ["req", "-x509", "-new", "-key", ca_key, "-days", "2", "-subj", "/CN=bloodhound-test-ca",
+         "-extensions", "v3_ca", "-config", ext_cfg, "-out", ca_crt]
     )
 
     def make_leaf(name: str):
         lkey = os.path.join(cert_dir, f"{name}.key")
         lcsr = os.path.join(cert_dir, f"{name}.csr")
         lcrt = os.path.join(cert_dir, f"{name}.pem")
-        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", lkey], check=True, capture_output=True)
-        subprocess.run(["openssl", "req", "-new", "-key", lkey, "-subj", f"/CN={name}", "-out", lcsr], check=True, capture_output=True)
-        subprocess.run(
-            ["openssl", "x509", "-req", "-in", lcsr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
-             "-days", "2", "-extfile", ext_cfg, "-extensions", "v3_leaf", "-out", lcrt],
-            check=True, capture_output=True,
+        run_ssl(["genpkey", "-algorithm", "ED25519", "-out", lkey])
+        run_ssl(["req", "-new", "-key", lkey, "-subj", f"/CN={name}", "-config", ext_cfg, "-out", lcsr])
+        run_ssl(
+            ["x509", "-req", "-in", lcsr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+             "-days", "2", "-extfile", ext_cfg, "-extensions", "v3_leaf", "-out", lcrt]
         )
         return lcrt, lkey
 
