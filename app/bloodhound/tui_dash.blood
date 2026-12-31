@@ -70,7 +70,7 @@ pub fn TopState.apply_health_json(mut st: TopState, json_text: str) {
 }
 
 priv fn poll_health(mut st: TopState, host: str, port: u16) needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto
 } {
     let resp = bhserver.http_request("GET", "http://${host}:${port}/health", "")
     if resp.ok {
@@ -129,7 +129,7 @@ pub fn draw_bloodhound_dashboard(st: TopState, mut v: tui.View<TopMsg>) {
 }
 
 pub fn run_top_dashboard(host: str, port: u16) -> u8 needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
     tls.Tls, crypto.Crypto, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     let run_cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: true, probes: true, tick_ms: 500u64, title: "bloodhound --top" }

@@ -97,7 +97,7 @@ priv fn find_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn parse_raw_http_response_bytes(raw: [u8]) -> RawHttpResp {
+pub fn parse_raw_http_response_bytes(raw: [u8]) -> RawHttpResp {
     let .Some(hend) = find_header_end(raw) else {
         return RawHttpResp { ok: false, status: 0i64, body: [], error: "malformed HTTP response" }
     }
@@ -128,7 +128,7 @@ pub fn http_exchange_raw_bytes(
     body: [u8],
     ca_path: str,
     sni_override: str,
-) -> RawHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> RawHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let .Some(u) = parse_url(url) else {
         return RawHttpResp { ok: false, status: 0i64, body: [], error: "unsupported URL (expected http:// or https://)" }
     }
@@ -173,17 +173,48 @@ pub fn http_exchange_raw_bytes(
 
     let rx = std.bytes.Bytes.new()
     let max_bytes = 33_554_432u64
-    let done = false
-    while !done && rx.len() < max_bytes {
-        let n_opt: Option<u64> = try { .Some(std.sys.Net.recv_upto(sock, mut rx, 16_384u64)?) } catch { std.sys.IoError { .. } => .None }
-        match n_opt {
-            .Some(n) if n > 0u64 => {
-                if h1_response_complete(rx.view_of()) { break }
+    let _nb = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { std.sys.IoError { .. } => false }
+    let rfd = std.os.into_raw(move sock)
+    let p_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
+    let timed_out = false
+    match move p_res {
+        .Ok(pol) => {
+            let _ = try { std.sys.Poll.register(mut pol, rfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let deadline_ms = now_epoch_ms() + 3_000i64
+            let done = false
+            while !done && rx.len() < max_bytes {
+                let rem_ms = deadline_ms - now_epoch_ms()
+                if rem_ms <= 0i64 {
+                    timed_out = true
+                    break
+                }
+                evs.clear()
+                let wait_ns = rem_ms.to_u64() * 1_000_000u64
+                let w_ok = try { let _ = std.sys.Poll.wait(mut pol, mut evs, .Some(wait_ns))?; true } catch { std.sys.IoError { .. } => false }
+                if !w_ok || evs.is_empty() {
+                    if now_epoch_ms() >= deadline_ms { timed_out = true }
+                    break
+                }
+                let fd = std.os.from_raw(rfd)
+                let n_opt: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 16_384u64)?) } catch { std.sys.IoError { .. } => .None }
+                let _ = std.os.into_raw(move fd)
+                match n_opt {
+                    .Some(n) if n > 0u64 => {
+                        if h1_response_complete(rx.view_of()) { break }
+                    }
+                    _ => done = true
+                }
             }
-            _ => done = true
+            let _ = try { std.sys.Poll.deregister(mut pol, rfd)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Poll.close(mut pol)?; true } catch { std.sys.IoError { .. } => false }
         }
+        .Err(_) => {}
     }
-    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(std.os.from_raw(rfd))
+    if timed_out && rx.is_empty() {
+        return RawHttpResp { ok: false, status: 0i64, body: [], error: "read timeout" }
+    }
 
     parse_raw_http_response_bytes(rx.view_of())
 }
@@ -196,7 +227,7 @@ pub fn http_exchange_raw(
     body: [u8],
     ca_path: str,
     sni_override: str,
-) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let raw = http_exchange_raw_bytes(method, url, extra_headers, body, ca_path, sni_override)
     SimpleHttpResp {
         ok: raw.ok,
@@ -211,7 +242,7 @@ pub fn http_request(
     method: str,
     url: str,
     body: str,
-) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let bb = std.bytes.of_str(body)
     let hdr = if !body.is_empty() { "Content-Type: application/json\r\n" } else { "" }
     http_exchange_raw(method, url, hdr, bb, "", "")

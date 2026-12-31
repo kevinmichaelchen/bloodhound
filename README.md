@@ -10,7 +10,7 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 
 - **OTLP/HTTP JSON Receiver (`:4318`):** Plug-and-play ingestion for `POST /v1/traces`, `POST /v1/metrics`, and `POST /v1/logs` (plus NDJSON logs) with constant-time Bearer `--ingest-token` authentication. Works out of the box with `bloodbal`, `bloodmist`, `bloodkey`, `b4`, `bloodrow`, `bloodpact`, and any standard OpenTelemetry SDK.
 - **HDR Latency Percentiles (`pkg/hdr`, `caps: []`):** Fixed-memory 22.5 KiB log-linear HDR histograms (`0..255 µs` 1 µs exact, `<=0.39%` relative error up to 268 s) computing real **P50 / P95 / P99** per service (`/api/overview`), per endpoint (`/api/endpoints`), and in Prometheus `/metrics` (`bloodhound_service_latency_us`).
-- **HTTP & HTTPS (`tls.Tls` + `std.sys.Dns`) Prometheus Scraping, Monitors & Webhooks:** Resolves real DNS hostnames (`https://demo.bloodstack.org/health`) and IPs, scrapes `http://` and `https://` Prometheus `0.0.4` endpoints (`[[scrape]]`, `--ca-cert` or OS roots), probes synthetic monitors (`[[monitors]]`), evaluates error-rate rules (`[[alerts]]`), and dispatches deduplicated `firing → resolved` JSON webhooks.
+- **Non-Blocking HTTP & HTTPS (`tls.Tls` + `std.sys.Dns`) Scraping, Monitors & Webhooks:** Resolves real DNS hostnames (`https://demo.bloodstack.org/health`) and IPs, runs plain-HTTP scrapes and synthetic monitors asynchronously on the `std.sys.Poll` reactor (zero A→B→A re-entrant OTLP deadlocks, bounded 3s read timeouts), supports HTTPS (`--ca-cert` or OS roots), evaluates error-rate rules (`[[alerts]]`), and dispatches deduplicated `firing → resolved` JSON webhooks.
 - **`b4` (`4+2` RS) Cold Snapshot Archiving & Restore CLI:** Checkpoints the `bsqlite` WAL, hashes the snapshot with BLAKE3-128, and uploads `<bucket>/bloodhound-<ts>.sqlite` + `latest.json` via AWS-LC `AWS4-HMAC-SHA256` SigV4 (`--snapshot-interval-sec` or `POST /api/snapshot`). Restore any snapshot fail-closed with `bloodhound restore --b4 ...` (verifies SQLite 3 magic + BLAKE3-128).
 - **Ed25519 Peer mTLS 1.3 Federation:** Mutually-authenticated `MTLS1`/`AUTH1`/`OK` TLS 1.3 server enforcement (`--peer-ca`) and multi-collector fleet rollup (`GET /api/federation`, `--federation-peers`), wire-compatible with `bloodrow`, `bloodpact`, and `b4`.
 - **Fail-Closed Public Read-Only Mode (`--readonly-ui`) & `--base-path`:** Expose a public live observability console behind `bloodbal`/`bloodmist` (e.g. `--readonly-ui --base-path /observability`) with `READ-ONLY UI` badge, 30s idle/slowloris eviction, `/api/federation` auth redaction, `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY`, and strict `403`/`401` write gating on `POST /v1/*` and `POST /api/snapshot`.
@@ -49,7 +49,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
 ./target/bloodhound --top --target 127.0.0.1:4318
 ./target/bloodhound query endpoints --target 127.0.0.1:4318
 
-# 7. Run the 12-part E2E observability probe
+# 7. Run the 13-part E2E observability probe
 python3 tools/bloodhound_probe.py ./target/bloodhound
 ```
 

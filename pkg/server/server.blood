@@ -3,9 +3,32 @@ namespace bhserver
 
 priv const MAX_REQ_BODY: u64 = 4_194_304u64
 priv const IDLE_TIMEOUT_MS: i64 = 30_000i64
+priv const OUTBOUND_TIMEOUT_MS: i64 = 3_000i64
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_CLIENT_BASE: u64 = 100u64
+priv const TOKEN_OUTBOUND_BASE: u64 = 2000u64
 priv const MAX_CLIENTS: u64 = 128u64
+priv const MAX_OUTBOUND: u64 = 32u64
+
+priv struct OutboundJob {
+    active: bool
+    is_monitor: bool
+    target_idx: u64
+    raw_fd: i32
+    started_ms: i64
+    rx: std.bytes.Bytes
+}
+
+priv fn OutboundJob.empty() -> OutboundJob {
+    OutboundJob {
+        active: false,
+        is_monitor: false,
+        target_idx: 0u64,
+        raw_fd: -1i32,
+        started_ms: 0i64,
+        rx: std.bytes.Bytes.new(),
+    }
+}
 
 priv struct ParsedReq {
     method: str
@@ -311,7 +334,7 @@ priv fn handle_request(
     mut store: bhstore.Store,
     trackers: [alert.Tracker],
     now_ms: i64,
-) -> HttpReply needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> HttpReply needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if req.method == "ERR_TOO_LARGE" {
         return HttpReply { status: "413 Payload Too Large", content_type: "application/json", body: "{\"error\":\"payload too large\"}" }
     }
@@ -431,73 +454,216 @@ priv fn dispatch_webhook(
     ca_file: str,
     sni: str,
     ev: alert.Event,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if url.is_empty() { return }
     let payload = "{\"source\":\"bloodhound\",\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"ts_ms\":${ev.ts_ms},\"name\":\"${otlp.json_escape(ev.name)}\",\"kind\":\"${otlp.json_escape(ev.kind)}\",\"state\":\"${otlp.json_escape(ev.state)}\",\"summary\":\"${otlp.json_escape(ev.summary)}\",\"detail\":\"${otlp.json_escape(ev.detail)}\"}"
     let _ = http_exchange_raw("POST", url, "Content-Type: application/json\r\n", std.bytes.of_str(payload), ca_file, sni)
+}
+
+priv fn apply_monitor_result(
+    cfg: bhconfig.Config,
+    mut store: bhstore.Store,
+    mut trackers: Vec<alert.Tracker>,
+    idx: u64,
+    resp: SimpleHttpResp,
+    lat: i64,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    if idx >= cfg.monitors.len() { return }
+    let m = cfg.monitors[idx]
+    let ca_file = if !cfg.ca_cert.is_empty() { cfg.ca_cert } else { cfg.peer_ca }
+    let status_ok = resp.status == m.expect_status
+    let sub_ok = m.expect_substring.is_empty() || resp.body.contains(m.expect_substring)
+    let ok = status_ok && sub_ok
+    let err = if ok {
+        ""
+    } else if !resp.error.is_empty() {
+        resp.error.clone()
+    } else if !status_ok {
+        "expected HTTP ${m.expect_status}, got ${resp.status}"
+    } else {
+        "missing expected substring"
+    }
+    let tr = trackers[idx].record(ok, resp.status, lat, err, now_ms)
+    if tr == .Fired || tr == .Resolved {
+        let st_lbl = if tr == .Fired { "firing" } else { "resolved" }
+        let summary = if tr == .Fired {
+            "Monitor ${m.name} DOWN (${err})"
+        } else {
+            "Monitor ${m.name} RECOVERED (HTTP ${resp.status}, ${lat} ms)"
+        }
+        let ev = alert.Event { ts_ms: now_ms, name: m.name.clone(), kind: "synthetic", state: st_lbl, summary, detail: m.url.clone() }
+        store.insert_alert_event(ev)
+        let wh = if !m.webhook_url.is_empty() { m.webhook_url } else { cfg.webhook_url }
+        dispatch_webhook(wh, ca_file, cfg.peer_sni, ev)
+    }
+}
+
+priv fn has_active_outbound(out_jobs: [OutboundJob], is_monitor: bool, target_idx: u64) -> bool {
+    for i in 0u64..out_jobs.len() {
+        if out_jobs[i].active && out_jobs[i].is_monitor == is_monitor && out_jobs[i].target_idx == target_idx {
+            return true
+        }
+    }
+    false
+}
+
+/// Launches a non-blocking plain-HTTP GET on the server `Poll` loop so monitored/scraped daemons
+/// that export OTLP back to this `bloodhound` instance during request handling can never deadlock.
+priv fn start_outbound_http(
+    url: str,
+    is_monitor: bool,
+    target_idx: u64,
+    now_ms: i64,
+    mut poller: std.sys.Poller,
+    mut out_jobs: Vec<OutboundJob>,
+) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
+    let free_i: Option<u64> = for i in 0u64..MAX_OUTBOUND {
+        if !out_jobs[i].active { break .Some(i) }
+    } else { .None }
+    let .Some(oi) = free_i else { return .Some("outbound pool busy") }
+    let .Some(u) = parse_url(url) else { return .Some("invalid URL") }
+    let .Some(addr) = resolve_socket_addr(u.host, u.port) else { return .Some("DNS resolution failed") }
+    let sock_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))?)
+    } catch { e => .Err(e) }
+    let sock = match move sock_res {
+        .Ok(fd) => move fd
+        .Err(_) => return .Some("connect failed")
+    }
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET ${u.path} HTTP/1.1\r\nHost: ${u.host}:${u.port}\r\nUser-Agent: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: close\r\n\r\n")
+    let sent = try {
+        let off = 0u64
+        while off < req.len() {
+            let n = std.sys.Net.send_from(sock, req, off)?
+            if n == 0u64 { break }
+            off = off + n
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent {
+        std.sys.Net.close_quiet(move sock)
+        return .Some("write failed")
+    }
+    let _nb = try { std.sys.Net.set_nonblocking(sock, true)?; true } catch { std.sys.IoError { .. } => false }
+    let rfd = std.os.into_raw(move sock)
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, rfd, std.sys.Token { raw: TOKEN_OUTBOUND_BASE + oi }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+        return .Some("poll register failed")
+    }
+    out_jobs[oi] = OutboundJob {
+        active: true,
+        is_monitor,
+        target_idx,
+        raw_fd: rfd,
+        started_ms: now_ms,
+        rx: std.bytes.Bytes.new(),
+    }
+    .None
+}
+
+priv fn finish_outbound_job(
+    cfg: bhconfig.Config,
+    mut store: bhstore.Store,
+    mut trackers: Vec<alert.Tracker>,
+    mut poller: std.sys.Poller,
+    mut job: OutboundJob,
+    err_override: str,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    if !job.active { return }
+    let rfd = job.raw_fd
+    let _ = try { std.sys.Poll.deregister(mut poller, rfd)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(std.os.from_raw(rfd))
+    let lat = now_ms - job.started_ms
+    let resp = if !err_override.is_empty() {
+        SimpleHttpResp { ok: false, status: 0i64, body: "", error: err_override.clone() }
+    } else {
+        let raw = parse_raw_http_response_bytes(job.rx.view_of())
+        SimpleHttpResp {
+            ok: raw.ok,
+            status: raw.status,
+            body: std.text.from_utf8_lossy(raw.body.view_of()),
+            error: raw.error,
+        }
+    }
+    if job.is_monitor {
+        apply_monitor_result(cfg, mut store, mut trackers, job.target_idx, resp, lat, now_ms)
+    } else if resp.ok && job.target_idx < cfg.scrapes.len() {
+        let samples = otlp.parse_prometheus_text(resp.body, cfg.scrapes[job.target_idx].name, now_ms)
+        let _ = store.insert_metrics(samples.view_of())
+    }
+    job = OutboundJob.empty()
 }
 
 priv fn run_background_jobs(
     cfg: bhconfig.Config,
     mut store: bhstore.Store,
     mut trackers: Vec<alert.Tracker>,
+    mut poller: std.sys.Poller,
+    mut out_jobs: Vec<OutboundJob>,
     mut last_scrape_ms: Vec<i64>,
     mut last_mon_ms: Vec<i64>,
     last_prune_ms: i64,
     last_snap_ms: i64,
     now_ms: i64,
-) -> (i64, i64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> (i64, i64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let ca_file = if !cfg.ca_cert.is_empty() { cfg.ca_cert } else { cfg.peer_ca }
     let empty: [u8; 0] = []
 
-    // 1. Prometheus /metrics scrapers (HTTP & HTTPS TLS 1.3)
+    // 0. Expire timed-out non-blocking outbound scrape/monitor jobs
+    for oi in 0u64..MAX_OUTBOUND {
+        if out_jobs[oi].active && (now_ms - out_jobs[oi].started_ms) >= OUTBOUND_TIMEOUT_MS {
+            finish_outbound_job(cfg, mut store, mut trackers, mut poller, mut out_jobs[oi], "read timeout", now_ms)
+        }
+    }
+
+    // 1. Prometheus /metrics scrapers (non-blocking Poll for HTTP, bounded TLS 1.3 for HTTPS)
     for i in 0u64..cfg.scrapes.len() {
         let sc = cfg.scrapes[i]
         let iv_ms = (sc.interval_sec * 1000u64).to_i64()
         if last_scrape_ms[i] == 0i64 || (now_ms - last_scrape_ms[i]) >= iv_ms {
-            last_scrape_ms[i] = now_ms
-            let resp = http_exchange_raw("GET", sc.url, "", empty, ca_file, cfg.peer_sni)
-            if resp.ok {
-                let samples = otlp.parse_prometheus_text(resp.body, sc.name, now_ms)
-                let _ = store.insert_metrics(samples.view_of())
+            if !sc.url.starts_with("https://") {
+                if !has_active_outbound(out_jobs.view_of(), false, i) {
+                    last_scrape_ms[i] = now_ms
+                    let _ = start_outbound_http(sc.url, false, i, now_ms, mut poller, mut out_jobs)
+                }
+            } else {
+                last_scrape_ms[i] = now_ms
+                let resp = http_exchange_raw("GET", sc.url, "", empty, ca_file, cfg.peer_sni)
+                if resp.ok {
+                    let samples = otlp.parse_prometheus_text(resp.body, sc.name, now_ms)
+                    let _ = store.insert_metrics(samples.view_of())
+                }
             }
         }
     }
 
-    // 2. Synthetic HTTP & HTTPS monitors
+    // 2. Synthetic HTTP & HTTPS monitors (non-blocking Poll for HTTP, bounded TLS 1.3 for HTTPS)
     let mon_count = cfg.monitors.len()
     for i in 0u64..mon_count {
         let m = cfg.monitors[i]
         let iv_ms = (m.interval_sec * 1000u64).to_i64()
         if last_mon_ms[i] == 0i64 || (now_ms - last_mon_ms[i]) >= iv_ms {
-            last_mon_ms[i] = now_ms
-            let t0 = now_epoch_ms()
-            let resp = http_exchange_raw("GET", m.url, "", empty, ca_file, cfg.peer_sni)
-            let lat = now_epoch_ms() - t0
-            let status_ok = resp.status == m.expect_status
-            let sub_ok = m.expect_substring.is_empty() || resp.body.contains(m.expect_substring)
-            let ok = status_ok && sub_ok
-            let err = if ok {
-                ""
-            } else if !resp.error.is_empty() {
-                resp.error.clone()
-            } else if !status_ok {
-                "expected HTTP ${m.expect_status}, got ${resp.status}"
-            } else {
-                "missing expected substring"
-            }
-            let tr = trackers[i].record(ok, resp.status, lat, err, now_ms)
-            if tr == .Fired || tr == .Resolved {
-                let st_lbl = if tr == .Fired { "firing" } else { "resolved" }
-                let summary = if tr == .Fired {
-                    "Monitor ${m.name} DOWN (${err})"
-                } else {
-                    "Monitor ${m.name} RECOVERED (HTTP ${resp.status}, ${lat} ms)"
+            if !m.url.starts_with("https://") {
+                if !has_active_outbound(out_jobs.view_of(), true, i) {
+                    last_mon_ms[i] = now_ms
+                    if start_outbound_http(m.url, true, i, now_ms, mut poller, mut out_jobs) is .Some(err) {
+                        let fail_resp = SimpleHttpResp { ok: false, status: 0i64, body: "", error: err }
+                        apply_monitor_result(cfg, mut store, mut trackers, i, fail_resp, 0i64, now_ms)
+                    }
                 }
-                let ev = alert.Event { ts_ms: now_ms, name: m.name.clone(), kind: "synthetic", state: st_lbl, summary, detail: m.url.clone() }
-                store.insert_alert_event(ev)
-                let wh = if !m.webhook_url.is_empty() { m.webhook_url } else { cfg.webhook_url }
-                dispatch_webhook(wh, ca_file, cfg.peer_sni, ev)
+            } else {
+                last_mon_ms[i] = now_ms
+                let t0 = now_epoch_ms()
+                let resp = http_exchange_raw("GET", m.url, "", empty, ca_file, cfg.peer_sni)
+                let lat = now_epoch_ms() - t0
+                apply_monitor_result(cfg, mut store, mut trackers, i, resp, lat, now_ms)
             }
         }
     }
@@ -633,7 +799,7 @@ priv fn process_h2(
     mut store: bhstore.Store,
     trackers: [alert.Tracker],
     now_ms: i64,
-) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let conn = match std.mem.replace(mut slot.h2, .None) {
         .Some(c) => move c
         .None => return true
@@ -818,6 +984,10 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
         slots.push(ClientSlot.empty())
         tslots.push_linear(TlsSlot.Plain)
     }
+    let out_jobs: Vec<OutboundJob> = Vec.with_capacity(MAX_OUTBOUND)
+    for _i in 0u64..MAX_OUTBOUND {
+        out_jobs.push(OutboundJob.empty())
+    }
 
     let scheme = if tls_enabled { "https" } else { "http" }
     let mtls_lbl = if peer_mtls_enabled { " peer_mtls=ed25519" } else { "" }
@@ -834,7 +1004,7 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
         let now_ms = now_epoch_ms()
         if now_ms - last_bg_ms >= 500i64 {
             last_bg_ms = now_ms
-            let (np, ns) = run_background_jobs(cfg, mut store, mut trackers, mut last_scrape_ms, mut last_mon_ms, last_prune_ms, last_snap_ms, now_ms)
+            let (np, ns) = run_background_jobs(cfg, mut store, mut trackers, mut poller, mut out_jobs, mut last_scrape_ms, mut last_mon_ms, last_prune_ms, last_snap_ms, now_ms)
             last_prune_ms = np
             last_snap_ms = ns
             // Push SSE log updates and evict idle non-SSE connections (slowloris protection)
@@ -920,6 +1090,26 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                         }
                         .Err(_) => acc_done = true
                     }
+                }
+            } else if tok >= TOKEN_OUTBOUND_BASE {
+                let oi = tok - TOKEN_OUTBOUND_BASE
+                if oi >= MAX_OUTBOUND || !out_jobs[oi].active { continue }
+                let fd = std.os.from_raw(out_jobs[oi].raw_fd)
+                let rd_chunk = std.bytes.Bytes.new()
+                let rd_res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut rd_chunk, 16_384u64)?) } catch { e => .Err(e) }
+                let _ = std.os.into_raw(move fd)
+                let finished = false
+                match rd_res {
+                    .Ok(n) if n > 0u64 => {
+                        out_jobs[oi].rx.push_bytes(rd_chunk.view_of())
+                        if h1_response_complete(out_jobs[oi].rx.view_of()) || out_jobs[oi].rx.len() >= 4_194_304u64 {
+                            finished = true
+                        }
+                    }
+                    _ => finished = true
+                }
+                if finished {
+                    finish_outbound_job(cfg, mut store, mut trackers, mut poller, mut out_jobs[oi], "", now_ms)
                 }
             } else if tok >= TOKEN_CLIENT_BASE {
                 let idx = tok - TOKEN_CLIENT_BASE

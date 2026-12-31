@@ -19,6 +19,11 @@
 - [x] **Public `--readonly-ui` & reverse-proxy hardening:** `--base-path /observability` prefix routing, 30s idle/slowloris connection eviction, `/api/federation` auth redaction in `--readonly-ui`, and `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY` headers
 - [x] **Embedded UI polish:** Indented parent→child trace waterfall tree with clickable span attribute inspector, live `EventSource` SSE log streaming toggle, and pure-SVG P50/P95/P99 latency bars
 
+## v0.1.3 — Non-Blocking Poll Outbound Probes & Bounded Read Timeouts ✅
+- [x] **Non-blocking `std.sys.Poll` outbound HTTP scrapes & synthetic monitors (`pkg/server/server.blood`):** Eliminates re-entrant A→B→A OTLP deadlocks when a monitored or scraped Bloodstack daemon pushes OTLP spans back to `bloodhound` during request handling
+- [x] **Bounded 3-second `Poll` read timeouts (`pkg/server/http_client.blood`):** Prevents stalled upstream targets, webhooks, or `b4` endpoints from ever blocking the server or CLI
+- [x] **13-part E2E probe suite (`tools/bloodhound_probe.py`):** Added Probe 13 verifying a re-entrant monitored daemon synchronously exporting OTLP spans back to `bloodhound` mid-request without deadlocking
+
 ## Future Backlog
 - [ ] OTLP/gRPC (protobuf over HTTP/2 on `:4317`) receiver alongside OTLP/HTTP JSON (`:4318`)
 - [ ] PromQL range-query subset (`rate()`, `histogram_quantile()`, label matchers)
