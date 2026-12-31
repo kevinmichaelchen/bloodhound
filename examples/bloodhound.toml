@@ -3,11 +3,30 @@ listen = "127.0.0.1:4318"
 data_dir = "./bloodhound_data"
 retention_hours = 24
 max_rows_per_table = 50000
-# Optional Bearer token required for POST /v1/{traces,metrics,logs}
+# Fail-closed public read-only dashboard mode for Bloodmist clusters:
+# readonly_ui = true
 # ingest_token = "change-me"
-# Optional AWS-LC TLS 1.3 + HTTP/2 (h2 ALPN)
+# Optional AWS-LC TLS 1.3 + HTTP/2 (h2 ALPN) server certs:
 # tls_cert = "/etc/bloodhound/cert.pem"
 # tls_key = "/etc/bloodhound/key.pem"
+# Optional custom CA bundle for https:// scrape, monitor & webhook targets:
+# ca_cert = "/etc/bloodhound/ca.pem"
+
+# Optional b4 (4+2 RS) cold archive snapshot shipping (AWS-LC SigV4 + BLAKE3-128)
+# [b4]
+# endpoint = "http://127.0.0.1:9000"
+# bucket = "bloodhound-snapshots"
+# access_key = "b4admin"
+# secret_key = "b4secret"
+# snapshot_interval_sec = 300
+
+# Optional Ed25519 Peer mTLS 1.3 multi-collector federation
+# [federation]
+# peer_ca = "/etc/bloodhound/peer-ca.pem"
+# peer_cert = "/etc/bloodhound/node.pem"
+# peer_key = "/etc/bloodhound/node.key"
+# peer_sni = "localhost"
+# peers = ["127.0.0.1:4319"]
 
 [[scrape]]
 name = "bloodmist"

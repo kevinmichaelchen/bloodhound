@@ -1,0 +1,136 @@
+/// Pure sans-I/O (`caps: []`, zero `unsafe`) fixed-memory log-linear HDR Histogram.
+///
+/// Geometry (matching `bloodwrk/pkg/stats`):
+/// - Exact 1 us resolution for `0..255 us` (buckets `0..255`).
+/// - 128 linear sub-buckets per power-of-two doubling from `256 us` up to `268.4 s`
+///   (`<= 0.39%` relative error across 6+ orders of magnitude).
+/// - Fixed `2,816 x 8 B = 22.5 KiB` bucket array: O(1) zero-allocation `record()`.
+namespace hdr
+
+pub const TOTAL_BUCKETS: u64 = 2816u64
+pub const MAX_TRACKABLE_US: u64 = 268_435_455u64
+
+priv fn msb_index_ge_256(v: u64) -> u64 {
+    let x = v
+    let r: u64 = 0u64
+    if x >= 65_536u64 { x = x >> 16u64; r = r + 16u64 }
+    if x >= 256u64 { x = x >> 8u64; r = r + 8u64 }
+    if x >= 16u64 { x = x >> 4u64; r = r + 4u64 }
+    if x >= 4u64 { x = x >> 2u64; r = r + 2u64 }
+    if x >= 2u64 { r = r + 1u64 }
+    r
+}
+
+pub fn value_to_bucket(val_us: u64) -> u64 {
+    if val_us < 256u64 { return val_us }
+    let clamped = if val_us > MAX_TRACKABLE_US { MAX_TRACKABLE_US } else { val_us }
+    let msb = msb_index_ge_256(clamped)
+    let shift = msb - 7u64
+    let idx = (shift << 7u64) + (clamped >> shift)
+    if idx >= TOTAL_BUCKETS { TOTAL_BUCKETS - 1u64 } else { idx }
+}
+
+pub fn bucket_upper_us(idx: u64) -> u64 {
+    if idx < 256u64 { return idx }
+    let c = if idx >= TOTAL_BUCKETS { TOTAL_BUCKETS - 1u64 } else { idx }
+    let shift = (c >> 7u64) - 1u64
+    let mant = 128u64 + (c & 127u64)
+    ((mant + 1u64) << shift) - 1u64
+}
+
+pub struct HdrHistogram {
+    pub buckets: Vec<u64>
+    pub total_count: u64
+    pub min_val: u64
+    pub max_val: u64
+    pub sum_us: f64
+}
+
+pub fn HdrHistogram.new() -> HdrHistogram {
+    let buckets: Vec<u64> = Vec.with_capacity(TOTAL_BUCKETS)
+    for _ in 0u64..TOTAL_BUCKETS { buckets.push(0u64) }
+    HdrHistogram {
+        buckets: move buckets,
+        total_count: 0u64,
+        min_val: 0u64,
+        max_val: 0u64,
+        sum_us: 0.0,
+    }
+}
+
+pub fn HdrHistogram.record(mut h: HdrHistogram, val_us: u64) {
+    let idx = value_to_bucket(val_us)
+    h.buckets[idx] = h.buckets[idx] + 1u64
+    if h.total_count == 0u64 {
+        h.min_val = val_us
+        h.max_val = val_us
+    } else {
+        if val_us < h.min_val { h.min_val = val_us }
+        if val_us > h.max_val { h.max_val = val_us }
+    }
+    h.total_count = h.total_count + 1u64
+    h.sum_us = h.sum_us + val_us.to_f64()
+}
+
+pub fn HdrHistogram.mean_us(h: HdrHistogram) -> f64 {
+    if h.total_count == 0u64 { 0.0 } else { h.sum_us / h.total_count.to_f64() }
+}
+
+/// Computes percentile `p_ten_thousandths` (`5000` = P50, `9500` = P95, `9900` = P99).
+pub fn HdrHistogram.percentile_us(h: HdrHistogram, p_ten_thousandths: u64) -> u64 {
+    if h.total_count == 0u64 { return 0u64 }
+    if p_ten_thousandths == 0u64 { return h.min_val }
+    if p_ten_thousandths >= 10_000u64 { return h.max_val }
+    let target_f = (h.total_count.to_f64() * p_ten_thousandths.to_f64()) / 10_000.0
+    let target_i = target_f.to_u64()
+    let target = if target_i.to_f64() < target_f { target_i + 1u64 } else if target_i == 0u64 { 1u64 } else { target_i }
+
+    let acc: u64 = 0u64
+    for i in 0u64..h.buckets.len() {
+        let c = h.buckets[i]
+        if c == 0u64 { continue }
+        acc = acc + c
+        if acc >= target {
+            let hi = bucket_upper_us(i)
+            return if hi > h.max_val { h.max_val } else { hi }
+        }
+    }
+    h.max_val
+}
+
+@derive(Copy)
+pub struct LatencySummary {
+    pub count: u64
+    pub min_us: u64
+    pub avg_us: f64
+    pub p50_us: u64
+    pub p95_us: u64
+    pub p99_us: u64
+    pub max_us: u64
+}
+
+pub fn HdrHistogram.summarize(h: HdrHistogram) -> LatencySummary {
+    LatencySummary {
+        count: h.total_count,
+        min_us: h.min_val,
+        avg_us: h.mean_us(),
+        p50_us: h.percentile_us(5000u64),
+        p95_us: h.percentile_us(9500u64),
+        p99_us: h.percentile_us(9900u64),
+        max_us: h.max_val,
+    }
+}
+
+test "hdr histogram computes exact P50/P95/P99 latency percentiles" {
+    let h = HdrHistogram.new()
+    for i in 1u64..101u64 {
+        h.record(i * 100u64) // 100 us .. 10,000 us
+    }
+    let s = h.summarize()
+    assert s.count == 100u64
+    assert s.min_us == 100u64
+    assert s.max_us == 10_000u64
+    assert s.p50_us >= 4980u64 && s.p50_us <= 5050u64
+    assert s.p95_us >= 9450u64 && s.p95_us <= 9600u64
+    assert s.p99_us >= 9850u64 && s.p99_us <= 10_000u64
+}

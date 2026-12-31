@@ -2,7 +2,7 @@
 /// Prometheus scraper, synthetic monitor runner, webhook dispatcher, SSE log tail, and embedded `blood-web` UI.
 Package {
     name: "bhserver"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     deps: [
         Dep { name: "otlp", caps: [] }
@@ -20,7 +20,8 @@ Package {
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

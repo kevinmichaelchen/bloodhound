@@ -1,10 +1,11 @@
 /// Pure-Blood SQLite 3 (`bsqlite`) observability storage engine for spans, metrics, logs, and alerts.
 Package {
     name: "bhstore"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     deps: [
         Dep { name: "otlp", caps: [] }
+        Dep { name: "hdr", caps: [] }
         Dep { name: "alert", caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]

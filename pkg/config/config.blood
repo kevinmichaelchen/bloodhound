@@ -33,6 +33,17 @@ pub struct Config {
     pub readonly_ui: bool
     pub tls_cert: str
     pub tls_key: str
+    pub ca_cert: str
+    pub peer_ca: str
+    pub peer_cert: str
+    pub peer_key: str
+    pub peer_sni: str
+    pub federation_peers: Vec<str>
+    pub b4_endpoint: str
+    pub b4_bucket: str
+    pub b4_access_key: str
+    pub b4_secret_key: str
+    pub snapshot_interval_sec: u64
     pub retention_hours: u64
     pub max_rows_per_table: u64
     pub webhook_url: str
@@ -49,6 +60,17 @@ pub fn Config.defaults() -> Config {
         readonly_ui: false,
         tls_cert: "",
         tls_key: "",
+        ca_cert: "",
+        peer_ca: "",
+        peer_cert: "",
+        peer_key: "",
+        peer_sni: "localhost",
+        federation_peers: [],
+        b4_endpoint: "",
+        b4_bucket: "bloodhound-snapshots",
+        b4_access_key: "",
+        b4_secret_key: "",
+        snapshot_interval_sec: 0u64,
         retention_hours: 24u64,
         max_rows_per_table: 50_000u64,
         webhook_url: "",
@@ -107,6 +129,26 @@ priv fn entries_bool(es: Vec<toml.Entry>, key: str, fallback: bool) -> bool {
     fallback
 }
 
+priv fn entries_str_list(es: Vec<toml.Entry>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..es.len() {
+        if es[i].key == key {
+            match es[i].value {
+                .Array { items } => {
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Str { v } => if !v.trim().is_empty() { out.push(v.trim().clone()) }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 priv fn apply_server_entries(mut cfg: Config, es: Vec<toml.Entry>) {
     cfg.listen = entries_str(es, "listen", cfg.listen)
     cfg.data_dir = entries_str(es, "data_dir", cfg.data_dir)
@@ -114,11 +156,42 @@ priv fn apply_server_entries(mut cfg: Config, es: Vec<toml.Entry>) {
     cfg.readonly_ui = entries_bool(es, "readonly_ui", cfg.readonly_ui)
     cfg.tls_cert = entries_str(es, "tls_cert", cfg.tls_cert)
     cfg.tls_key = entries_str(es, "tls_key", cfg.tls_key)
+    cfg.ca_cert = entries_str(es, "ca_cert", cfg.ca_cert)
+    cfg.peer_ca = entries_str(es, "peer_ca", cfg.peer_ca)
+    cfg.peer_cert = entries_str(es, "peer_cert", cfg.peer_cert)
+    cfg.peer_key = entries_str(es, "peer_key", cfg.peer_key)
+    cfg.peer_sni = entries_str(es, "peer_sni", cfg.peer_sni)
+    let peers = entries_str_list(es, "federation_peers")
+    if !peers.is_empty() { cfg.federation_peers = peers }
+    cfg.b4_endpoint = entries_str(es, "b4_endpoint", cfg.b4_endpoint)
+    cfg.b4_bucket = entries_str(es, "b4_bucket", cfg.b4_bucket)
+    cfg.b4_access_key = entries_str(es, "b4_access_key", cfg.b4_access_key)
+    cfg.b4_secret_key = entries_str(es, "b4_secret_key", cfg.b4_secret_key)
+    let si = entries_i64(es, "snapshot_interval_sec", cfg.snapshot_interval_sec.to_i64())
+    if si >= 0i64 { cfg.snapshot_interval_sec = si.to_u64() }
     cfg.webhook_url = entries_str(es, "webhook_url", cfg.webhook_url)
     let rh = entries_i64(es, "retention_hours", cfg.retention_hours.to_i64())
     if rh > 0i64 { cfg.retention_hours = rh.to_u64() }
     let mr = entries_i64(es, "max_rows_per_table", cfg.max_rows_per_table.to_i64())
     if mr >= 0i64 { cfg.max_rows_per_table = mr.to_u64() }
+}
+
+priv fn apply_b4_entries(mut cfg: Config, es: Vec<toml.Entry>) {
+    cfg.b4_endpoint = entries_str(es, "endpoint", cfg.b4_endpoint)
+    cfg.b4_bucket = entries_str(es, "bucket", cfg.b4_bucket)
+    cfg.b4_access_key = entries_str(es, "access_key", cfg.b4_access_key)
+    cfg.b4_secret_key = entries_str(es, "secret_key", cfg.b4_secret_key)
+    let si = entries_i64(es, "snapshot_interval_sec", cfg.snapshot_interval_sec.to_i64())
+    if si >= 0i64 { cfg.snapshot_interval_sec = si.to_u64() }
+}
+
+priv fn apply_federation_entries(mut cfg: Config, es: Vec<toml.Entry>) {
+    cfg.peer_ca = entries_str(es, "peer_ca", cfg.peer_ca)
+    cfg.peer_cert = entries_str(es, "peer_cert", cfg.peer_cert)
+    cfg.peer_key = entries_str(es, "peer_key", cfg.peer_key)
+    cfg.peer_sni = entries_str(es, "peer_sni", cfg.peer_sni)
+    let peers = entries_str_list(es, "peers")
+    if !peers.is_empty() { cfg.federation_peers = peers }
 }
 
 pub fn parse_toml_str(src: str) -> Config fails { toml.Error } {
@@ -129,12 +202,22 @@ pub fn parse_toml_str(src: str) -> Config fails { toml.Error } {
         _ => []
     }
 
-    // Pass 1: apply [server] / top-level scalar settings first so default webhook_url is ready
+    // Pass 1: apply [server], [b4], [federation] / top-level scalar settings first
     apply_server_entries(mut cfg, top)
     for i in 0u64..top.len() {
         if top[i].key == "server" {
             match top[i].value {
                 .Table { entries: se } => apply_server_entries(mut cfg, se)
+                _ => {}
+            }
+        } else if top[i].key == "b4" {
+            match top[i].value {
+                .Table { entries: be } => apply_b4_entries(mut cfg, be)
+                _ => {}
+            }
+        } else if top[i].key == "federation" {
+            match top[i].value {
+                .Table { entries: fe } => apply_federation_entries(mut cfg, fe)
                 _ => {}
             }
         }
@@ -236,10 +319,17 @@ pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError }
     }
 }
 
-test "parse_toml_str loads server, scrapes, monitors, and alerts" {
-    let src = "[server]\nlisten = \"127.0.0.1:4318\"\nretention_hours = 12\n\n[[scrape]]\nname = \"bloodmist\"\nurl = \"http://127.0.0.1:8080/metrics\"\ninterval_sec = 10\n\n[[monitors]]\nname = \"demo\"\nurl = \"http://127.0.0.1:8080/health\"\nexpect_status = 200\nfor_checks = 1\n\n[[alerts]]\nname = \"err-spike\"\nkind = \"error_rate_pct\"\nservice = \"bloodmist\"\nthreshold = 2.5\n"
+test "parse_toml_str loads server, b4, federation, scrapes, monitors, and alerts" {
+    let src = "[server]\nlisten = \"127.0.0.1:4318\"\nretention_hours = 12\nreadonly_ui = true\nca_cert = \"/tmp/ca.pem\"\n\n[b4]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"bh-cold\"\naccess_key = \"ak\"\nsecret_key = \"sk\"\nsnapshot_interval_sec = 300\n\n[federation]\npeer_ca = \"/tmp/peer-ca.pem\"\npeers = [\"127.0.0.1:4319\"]\n\n[[scrape]]\nname = \"bloodmist\"\nurl = \"https://127.0.0.1:8443/metrics\"\ninterval_sec = 10\n\n[[monitors]]\nname = \"demo\"\nurl = \"http://127.0.0.1:8080/health\"\nexpect_status = 200\nfor_checks = 1\n\n[[alerts]]\nname = \"err-spike\"\nkind = \"error_rate_pct\"\nservice = \"bloodmist\"\nthreshold = 2.5\n"
     let cfg = parse_toml_str(src)?
     assert cfg.retention_hours == 12u64
+    assert cfg.readonly_ui
+    assert cfg.ca_cert == "/tmp/ca.pem"
+    assert cfg.b4_endpoint == "http://127.0.0.1:9000"
+    assert cfg.b4_bucket == "bh-cold"
+    assert cfg.snapshot_interval_sec == 300u64
+    assert cfg.peer_ca == "/tmp/peer-ca.pem"
+    assert cfg.federation_peers.len() == 1u64
     assert cfg.scrapes.len() == 1u64
     assert cfg.monitors.len() == 1u64
     assert cfg.alerts.len() == 1u64

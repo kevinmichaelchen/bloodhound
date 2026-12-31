@@ -12,6 +12,7 @@ priv struct ParsedReq {
     query: str
     auth: str
     body: Vec<u8>
+    close_after: bool = false
 }
 
 priv struct HttpReply {
@@ -52,6 +53,7 @@ priv fn ClientSlot.empty() -> ClientSlot {
 priv linear enum TlsSlot {
     Plain
     Handshaking(tls.Conn)
+    AwaitingMtls { conn: tls.Conn, nonce_hex: str, auth_buf: std.bytes.Bytes }
     Active(tls.Conn)
 }
 
@@ -76,6 +78,7 @@ priv fn tls_slot_close(move st: TlsSlot) needs { tls.Tls } {
     match move st {
         .Plain => {}
         .Handshaking(c) => tls.Tls.close(move c)
+        .AwaitingMtls { conn, .. } => tls.Tls.close(move conn)
         .Active(c) => tls.Tls.close(move c)
     }
 }
@@ -169,10 +172,25 @@ priv fn const_time_eq(a: str, b: str) -> bool {
     diff == 0u8
 }
 
-priv fn check_ingest_auth(cfg: bhconfig.Config, auth_hdr: str) -> bool {
-    if cfg.ingest_token.is_empty() { return true }
-    let expected = "Bearer ${cfg.ingest_token}"
-    const_time_eq(auth_hdr, expected)
+priv fn check_write_auth(cfg: bhconfig.Config, auth_hdr: str) -> Option<HttpReply> {
+    if cfg.readonly_ui && cfg.ingest_token.is_empty() {
+        return .Some(HttpReply {
+            status: "403 Forbidden",
+            content_type: "application/json",
+            body: "{\"error\":\"readonly-ui mode: writes require ingest_token\"}",
+        })
+    }
+    if !cfg.ingest_token.is_empty() {
+        let expected = "Bearer ${cfg.ingest_token}"
+        if !const_time_eq(auth_hdr, expected) {
+            return .Some(HttpReply {
+                status: "401 Unauthorized",
+                content_type: "application/json",
+                body: "{\"error\":\"invalid ingest token\"}",
+            })
+        }
+    }
+    .None
 }
 
 priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
@@ -196,6 +214,7 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
     }
     let content_len = 0u64
     let auth = ""
+    let close_after = false
     for i in 1u64..lines.len() {
         let ln = lines[i]
         let lb = std.bytes.of_str(ln)
@@ -209,10 +228,12 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
             content_len = parse_u64_default(v, 0u64)
         } else if k == "authorization" {
             auth = v
+        } else if k == "connection" && ascii_lower(v).contains("close") {
+            close_after = true
         }
     }
     if content_len > MAX_REQ_BODY {
-        return .Some((ParsedReq { method: "ERR_TOO_LARGE", path, query, auth, body: [] }, buf.len()))
+        return .Some((ParsedReq { method: "ERR_TOO_LARGE", path, query, auth, body: [], close_after: true }, buf.len()))
     }
     let body_start = hend + 4u64
     let total = body_start + content_len
@@ -222,17 +243,18 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
     } else {
         []
     }
-    .Some((ParsedReq { method, path, query, auth, body }, total))
+    .Some((ParsedReq { method, path, query, auth, body, close_after }, total))
 }
 
-priv fn format_h1_response(rep: HttpReply) -> Vec<u8> {
+priv fn format_h1_response(rep: HttpReply, close_after: bool) -> Vec<u8> {
     let bb = std.bytes.of_str(rep.body)
     let out = std.bytes.Bytes.with_capacity(bb.len() + 256u64)
     if rep.is_sse {
         out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")
         out.push_bytes(bb)
     } else {
-        out.push_str("HTTP/1.1 ${rep.status}\r\nContent-Type: ${rep.content_type}\r\nContent-Length: ${bb.len()}\r\nServer: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: keep-alive\r\n\r\n")
+        let conn_hdr = if close_after { "close" } else { "keep-alive" }
+        out.push_str("HTTP/1.1 ${rep.status}\r\nContent-Type: ${rep.content_type}\r\nContent-Length: ${bb.len()}\r\nServer: bloodhound/${otlp.BLOODHOUND_VERSION}\r\nConnection: ${conn_hdr}\r\n\r\n")
         out.push_bytes(bb)
     }
     vec_from_slice(out.view_of())
@@ -260,46 +282,47 @@ priv fn build_monitors_json(trackers: [alert.Tracker]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn build_prom_self_metrics(st: bhstore.StoreStats, trackers: [alert.Tracker]) -> str {
+priv fn build_prom_self_metrics(st: bhstore.StoreStats, trackers: [alert.Tracker], hdr_prom: str) -> str {
     let firing = 0u64
     for i in 0u64..trackers.len() {
         if trackers[i].state == .Firing { firing = firing + 1u64 }
     }
-    "# HELP bloodhound_spans_ingested_total Total OTLP spans ingested.\n# TYPE bloodhound_spans_ingested_total counter\nbloodhound_spans_ingested_total ${st.spans_ingested}\n# HELP bloodhound_metrics_ingested_total Total metric samples ingested.\n# TYPE bloodhound_metrics_ingested_total counter\nbloodhound_metrics_ingested_total ${st.metrics_ingested}\n# HELP bloodhound_logs_ingested_total Total log records ingested.\n# TYPE bloodhound_logs_ingested_total counter\nbloodhound_logs_ingested_total ${st.logs_ingested}\n# HELP bloodhound_alerts_recorded_total Total alert state transitions recorded.\n# TYPE bloodhound_alerts_recorded_total counter\nbloodhound_alerts_recorded_total ${st.alerts_recorded}\n# HELP bloodhound_monitors_firing Current number of firing monitors/alerts.\n# TYPE bloodhound_monitors_firing gauge\nbloodhound_monitors_firing ${firing}\n# HELP bloodhound_db_size_bytes SQLite database file size in bytes.\n# TYPE bloodhound_db_size_bytes gauge\nbloodhound_db_size_bytes ${st.db_size_bytes}\n"
+    "# HELP bloodhound_spans_ingested_total Total OTLP spans ingested.\n# TYPE bloodhound_spans_ingested_total counter\nbloodhound_spans_ingested_total ${st.spans_ingested}\n# HELP bloodhound_metrics_ingested_total Total metric samples ingested.\n# TYPE bloodhound_metrics_ingested_total counter\nbloodhound_metrics_ingested_total ${st.metrics_ingested}\n# HELP bloodhound_logs_ingested_total Total log records ingested.\n# TYPE bloodhound_logs_ingested_total counter\nbloodhound_logs_ingested_total ${st.logs_ingested}\n# HELP bloodhound_alerts_recorded_total Total alert state transitions recorded.\n# TYPE bloodhound_alerts_recorded_total counter\nbloodhound_alerts_recorded_total ${st.alerts_recorded}\n# HELP bloodhound_snapshots_uploaded_total Total b4 cold archive snapshots uploaded.\n# TYPE bloodhound_snapshots_uploaded_total counter\nbloodhound_snapshots_uploaded_total ${st.snapshots_uploaded}\n# HELP bloodhound_monitors_firing Current number of firing monitors/alerts.\n# TYPE bloodhound_monitors_firing gauge\nbloodhound_monitors_firing ${firing}\n# HELP bloodhound_db_size_bytes SQLite database file size in bytes.\n# TYPE bloodhound_db_size_bytes gauge\nbloodhound_db_size_bytes ${st.db_size_bytes}\n${hdr_prom}"
 }
 
 priv fn handle_request(
     req: ParsedReq,
     cfg: bhconfig.Config,
     tls_enabled: bool,
+    peer_mtls_enabled: bool,
     mut store: bhstore.Store,
     trackers: [alert.Tracker],
     now_ms: i64,
-) -> HttpReply needs { std.sys.Fs } {
+) -> HttpReply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if req.method == "ERR_TOO_LARGE" {
         return HttpReply { status: "413 Payload Too Large", content_type: "application/json", body: "{\"error\":\"payload too large\"}" }
     }
 
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
-        return HttpReply { status: "200 OK", content_type: "text/html; charset=utf-8", body: render_dashboard_html() }
+        return HttpReply { status: "200 OK", content_type: "text/html; charset=utf-8", body: render_dashboard_html(cfg.readonly_ui) }
     }
     if req.method == "GET" && req.path == "/app.js" {
         return HttpReply { status: "200 OK", content_type: "application/javascript; charset=utf-8", body: dashboard_js() }
     }
     if req.method == "GET" && req.path == "/health" {
         let st = store.stats()
-        let body = "{\"ok\":true,\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"tls\":${tls_enabled},\"http2\":true,\"crypto_backend\":\"blood-tls-awslc\",\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"db_size_bytes\":${st.db_size_bytes}}"
+        let b4_on = !cfg.b4_endpoint.is_empty() && !cfg.b4_bucket.is_empty()
+        let body = "{\"ok\":true,\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"tls\":${tls_enabled},\"peer_mtls\":${peer_mtls_enabled},\"readonly_ui\":${cfg.readonly_ui},\"b4_archive\":${b4_on},\"http2\":true,\"crypto_backend\":\"blood-tls-awslc\",\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"last_snapshot_key\":\"${otlp.json_escape(store.last_snapshot_key)}\",\"last_snapshot_blake3\":\"${otlp.json_escape(store.last_snapshot_blake3)}\",\"db_size_bytes\":${st.db_size_bytes}}"
         return HttpReply { status: "200 OK", content_type: "application/json", body }
     }
     if req.method == "GET" && req.path == "/metrics" {
-        return HttpReply { status: "200 OK", content_type: "text/plain; version=0.0.4", body: build_prom_self_metrics(store.stats(), trackers) }
+        let hdr_prom = store.export_service_hdr_prom(now_ms - 3_600_000i64)
+        return HttpReply { status: "200 OK", content_type: "text/plain; version=0.0.4", body: build_prom_self_metrics(store.stats(), trackers, hdr_prom) }
     }
 
     // OTLP / NDJSON Ingest endpoints
     if req.method == "POST" && (req.path == "/v1/traces" || req.path == "/v1/metrics" || req.path == "/v1/logs") {
-        if !check_ingest_auth(cfg, req.auth) {
-            return HttpReply { status: "401 Unauthorized", content_type: "application/json", body: "{\"error\":\"invalid ingest token\"}" }
-        }
+        if check_write_auth(cfg, req.auth) is .Some(err_rep) { return err_rep }
         if req.path == "/v1/traces" {
             let spans = otlp.parse_otlp_traces(req.body.view_of())
             let n = store.insert_spans(spans.view_of(), now_ms)
@@ -315,11 +338,39 @@ priv fn handle_request(
         return HttpReply { status: "200 OK", content_type: "application/json", body: "{\"partialSuccess\":{},\"accepted_logs\":${n}}" }
     }
 
+    // On-demand b4 (4+2 RS) cold archive snapshot trigger
+    if req.method == "POST" && req.path == "/api/snapshot" {
+        if check_write_auth(cfg, req.auth) is .Some(err_rep) { return err_rep }
+        let res = upload_b4_snapshot(cfg, mut store, now_ms)
+        if res.ok {
+            return HttpReply {
+                status: "200 OK",
+                content_type: "application/json",
+                body: "{\"ok\":true,\"key\":\"${otlp.json_escape(res.key)}\",\"blake3\":\"${otlp.json_escape(res.blake3_hex)}\",\"bytes\":${res.bytes}}",
+            }
+        }
+        return HttpReply {
+            status: "502 Bad Gateway",
+            content_type: "application/json",
+            body: "{\"ok\":false,\"error\":\"${otlp.json_escape(res.error)}\"}",
+        }
+    }
+
     // Query APIs
     if req.method == "GET" && req.path == "/api/overview" {
         let win_ms = parse_i64_default(query_param(req.query, "window_ms"), 3_600_000i64)
         let since = if win_ms > 0i64 { now_ms - win_ms } else { 0i64 }
         return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_overview_json(since) }
+    }
+    if req.method == "GET" && req.path == "/api/endpoints" {
+        let svc = query_param(req.query, "service")
+        let win_ms = parse_i64_default(query_param(req.query, "window_ms"), 3_600_000i64)
+        let since = if win_ms > 0i64 { now_ms - win_ms } else { 0i64 }
+        let lim = parse_u64_default(query_param(req.query, "limit"), 50u64)
+        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_endpoints_json(svc, since, lim) }
+    }
+    if req.method == "GET" && req.path == "/api/federation" {
+        return HttpReply { status: "200 OK", content_type: "application/json", body: query_federation_json(cfg) }
     }
     if req.method == "GET" && req.path == "/api/traces" {
         let svc = query_param(req.query, "service")
@@ -358,10 +409,15 @@ priv fn handle_request(
     HttpReply { status: "404 Not Found", content_type: "application/json", body: "{\"error\":\"not found\"}" }
 }
 
-priv fn dispatch_webhook(url: str, ev: alert.Event) needs { std.sys.Net } {
+priv fn dispatch_webhook(
+    url: str,
+    ca_file: str,
+    sni: str,
+    ev: alert.Event,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if url.is_empty() { return }
     let payload = "{\"source\":\"bloodhound\",\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"ts_ms\":${ev.ts_ms},\"name\":\"${otlp.json_escape(ev.name)}\",\"kind\":\"${otlp.json_escape(ev.kind)}\",\"state\":\"${otlp.json_escape(ev.state)}\",\"summary\":\"${otlp.json_escape(ev.summary)}\",\"detail\":\"${otlp.json_escape(ev.detail)}\"}"
-    let _ = http_request("POST", url, payload)
+    let _ = http_exchange_raw("POST", url, "Content-Type: application/json\r\n", std.bytes.of_str(payload), ca_file, sni)
 }
 
 priv fn run_background_jobs(
@@ -371,15 +427,19 @@ priv fn run_background_jobs(
     mut last_scrape_ms: Vec<i64>,
     mut last_mon_ms: Vec<i64>,
     last_prune_ms: i64,
+    last_snap_ms: i64,
     now_ms: i64,
-) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    // 1. Prometheus /metrics scrapers
+) -> (i64, i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let ca_file = if !cfg.ca_cert.is_empty() { cfg.ca_cert } else { cfg.peer_ca }
+    let empty: [u8; 0] = []
+
+    // 1. Prometheus /metrics scrapers (HTTP & HTTPS TLS 1.3)
     for i in 0u64..cfg.scrapes.len() {
         let sc = cfg.scrapes[i]
         let iv_ms = (sc.interval_sec * 1000u64).to_i64()
         if last_scrape_ms[i] == 0i64 || (now_ms - last_scrape_ms[i]) >= iv_ms {
             last_scrape_ms[i] = now_ms
-            let resp = http_request("GET", sc.url, "")
+            let resp = http_exchange_raw("GET", sc.url, "", empty, ca_file, cfg.peer_sni)
             if resp.ok {
                 let samples = otlp.parse_prometheus_text(resp.body, sc.name, now_ms)
                 let _ = store.insert_metrics(samples.view_of())
@@ -387,7 +447,7 @@ priv fn run_background_jobs(
         }
     }
 
-    // 2. Synthetic HTTP monitors
+    // 2. Synthetic HTTP & HTTPS monitors
     let mon_count = cfg.monitors.len()
     for i in 0u64..mon_count {
         let m = cfg.monitors[i]
@@ -395,7 +455,7 @@ priv fn run_background_jobs(
         if last_mon_ms[i] == 0i64 || (now_ms - last_mon_ms[i]) >= iv_ms {
             last_mon_ms[i] = now_ms
             let t0 = now_epoch_ms()
-            let resp = http_request("GET", m.url, "")
+            let resp = http_exchange_raw("GET", m.url, "", empty, ca_file, cfg.peer_sni)
             let lat = now_epoch_ms() - t0
             let status_ok = resp.status == m.expect_status
             let sub_ok = m.expect_substring.is_empty() || resp.body.contains(m.expect_substring)
@@ -420,7 +480,7 @@ priv fn run_background_jobs(
                 let ev = alert.Event { ts_ms: now_ms, name: m.name.clone(), kind: "synthetic", state: st_lbl, summary, detail: m.url.clone() }
                 store.insert_alert_event(ev)
                 let wh = if !m.webhook_url.is_empty() { m.webhook_url } else { cfg.webhook_url }
-                dispatch_webhook(wh, ev)
+                dispatch_webhook(wh, ca_file, cfg.peer_sni, ev)
             }
         }
     }
@@ -444,17 +504,29 @@ priv fn run_background_jobs(
                 let ev = alert.Event { ts_ms: now_ms, name: r.name.clone(), kind: r.kind.clone(), state: st_lbl, summary, detail: r.service.clone() }
                 store.insert_alert_event(ev)
                 let wh = if !r.webhook_url.is_empty() { r.webhook_url } else { cfg.webhook_url }
-                dispatch_webhook(wh, ev)
+                dispatch_webhook(wh, ca_file, cfg.peer_sni, ev)
             }
         }
     }
 
-    // 4. Periodic retention prune (every 60s)
-    if now_ms - last_prune_ms >= 60_000i64 {
-        store.prune(now_ms, cfg.retention_hours, cfg.max_rows_per_table)
-        return now_ms
+    // 4. Periodic b4 (4+2 RS) cold archive snapshot shipping
+    let next_snap_ms = last_snap_ms
+    if !cfg.b4_endpoint.is_empty() && cfg.snapshot_interval_sec > 0u64 {
+        let snap_iv_ms = (cfg.snapshot_interval_sec * 1000u64).to_i64()
+        if (now_ms - last_snap_ms) >= snap_iv_ms {
+            next_snap_ms = now_ms
+            let _ = upload_b4_snapshot(cfg, mut store, now_ms)
+        }
     }
-    last_prune_ms
+
+    // 5. Periodic retention prune (every 60s)
+    let next_prune_ms = if now_ms - last_prune_ms >= 60_000i64 {
+        store.prune(now_ms, cfg.retention_hours, cfg.max_rows_per_table)
+        now_ms
+    } else {
+        last_prune_ms
+    }
+    (next_prune_ms, next_snap_ms)
 }
 
 priv fn write_all_fd(raw_fd: i32, data: [u8]) -> bool needs { std.sys.Net } {
@@ -540,10 +612,11 @@ priv fn process_h2(
     mut tslot: TlsSlot,
     cfg: bhconfig.Config,
     tls_enabled: bool,
+    peer_mtls_enabled: bool,
     mut store: bhstore.Store,
     trackers: [alert.Tracker],
     now_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Net, tls.Tls } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let conn = match std.mem.replace(mut slot.h2, .None) {
         .Some(c) => move c
         .None => return true
@@ -581,7 +654,7 @@ priv fn process_h2(
                     }
                 }
                 let parsed = ParsedReq { method, path, query, auth, body: move message.body }
-                let rep = handle_request(parsed, cfg, tls_enabled, mut store, trackers, now_ms)
+                let rep = handle_request(parsed, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers, now_ms)
                 let fields: Vec<http.H2Field> = [
                     http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str(h2_status_of(rep.status))),
                     http.H2Field.new(std.bytes.of_str("content-type"), std.bytes.of_str(rep.content_type)),
@@ -608,7 +681,7 @@ priv fn process_h2(
 
 /// Runs the `bloodhound` observability server until terminated.
 pub fn run(cfg: bhconfig.Config) -> u8 needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, crypto.Crypto
 } {
     let .Some(addr) = parse_bind(cfg.listen) else {
         std.sys.Stdio.eprintln("bloodhound: invalid listen address: ${cfg.listen}")
@@ -624,6 +697,16 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     }
 
     let tls_enabled = !cfg.tls_cert.is_empty() && !cfg.tls_key.is_empty()
+    let peer_ca_pem: Vec<u8> = if tls_enabled && !cfg.peer_ca.is_empty() {
+        try { std.sys.Fs.read(cfg.peer_ca)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodhound: failed to read peer_ca ${cfg.peer_ca}")
+            store.close()
+            return 1u8
+        } }
+    } else {
+        []
+    }
+    let peer_mtls_enabled = !peer_ca_pem.is_empty()
     let tls_srv: TlsServerOpt = if tls_enabled {
         let cert_pem = try { std.sys.Fs.read(cfg.tls_cert)? } catch { std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bloodhound: failed to read tls_cert ${cfg.tls_cert}")
@@ -635,10 +718,18 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
             store.close()
             return 1u8
         } }
-        let names: Vec<str> = ["localhost"]
+        let chain_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try { .Ok(tls.cfg_chain_pem(cert_pem)?) } catch { e => .Err(e) }
+        let names: Vec<str> = match chain_res {
+            .Ok(ch) if !ch.is_empty() => {
+                let dns = extract_cert_dns_names(ch[0].view_of())
+                if dns.is_empty() { ["localhost"] } else { dns }
+            }
+            _ => ["localhost"]
+        }
         let ident_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
             .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, move names)?)
         } catch { e => .Err(e) }
+        mtls_zeroize(mut key_pem)
         let ident = match move ident_res {
             .Ok(id) => move id
             .Err(_) => {
@@ -650,7 +741,7 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
         let idents = Vec.new_linear<tls.ServerIdentity>()
         idents.push_linear(move ident)
         let suites: Vec<tls.CipherSuite> = []
-        let alpn: Vec<str> = ["h2", "http/1.1"]
+        let alpn: Vec<str> = if peer_mtls_enabled { [] } else { ["h2", "http/1.1"] }
         let tcfg = tls.ServerConfig { identities: move idents, fallback: .Some(0u64), alpn: move alpn, suites: move suites }
         let srv_res: Result<tls.Server, str> = try { .Ok(tls.Tls.open_server(move tcfg)?) } catch { _ => .Err("open_server failed") }
         match move srv_res {
@@ -710,10 +801,13 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     }
 
     let scheme = if tls_enabled { "https" } else { "http" }
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("bloodhound ${otlp.BLOODHOUND_VERSION} (OTLP + Prometheus + Logs + Monitors, HTTP/2 + AWS-LC TLS) listening on ${scheme}://${cfg.listen} (db=${store.db_path})\n"))?; true } catch { std.sys.IoError { .. } => false }
+    let mtls_lbl = if peer_mtls_enabled { " peer_mtls=ed25519" } else { "" }
+    let ro_lbl = if cfg.readonly_ui { " readonly_ui=true" } else { "" }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("bloodhound ${otlp.BLOODHOUND_VERSION} (OTLP + Prometheus + Logs + Monitors, HTTP/2 + AWS-LC TLS${mtls_lbl}${ro_lbl}) listening on ${scheme}://${cfg.listen} (db=${store.db_path})\n"))?; true } catch { std.sys.IoError { .. } => false }
 
     let last_bg_ms = 0i64
     let last_prune_ms = now_epoch_ms()
+    let last_snap_ms = now_epoch_ms()
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
 
     let running = true
@@ -721,7 +815,9 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
         let now_ms = now_epoch_ms()
         if now_ms - last_bg_ms >= 500i64 {
             last_bg_ms = now_ms
-            last_prune_ms = run_background_jobs(cfg, mut store, mut trackers, mut last_scrape_ms, mut last_mon_ms, last_prune_ms, now_ms)
+            let (np, ns) = run_background_jobs(cfg, mut store, mut trackers, mut last_scrape_ms, mut last_mon_ms, last_prune_ms, last_snap_ms, now_ms)
+            last_prune_ms = np
+            last_snap_ms = ns
             // Push SSE log updates to connected tail clients
             for si in 0u64..MAX_CLIENTS {
                 if slots[si].alive && slots[si].is_sse {
@@ -826,11 +922,102 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                                         match sres {
                                             .Ok(.NeedMore) => tls_slot_replace(mut tslots[idx], TlsSlot.Handshaking(move conn))
                                             .Ok(.ServerEstablished { peer }) => {
-                                                slots[idx].tls_ready = true
-                                                if peer.alpn == .Some("h2") { negotiated_h2 = true }
-                                                tls_slot_replace(mut tslots[idx], TlsSlot.Active(move conn))
+                                                if peer_mtls_enabled {
+                                                    match mtls_random_nonce_hex() {
+                                                        .Some(nonce_hex) => {
+                                                            let chal = std.bytes.of_str("MTLS1 ${nonce_hex}\n")
+                                                            let chal_tx: Vec<u8> = []
+                                                            let csres: Result<(), tls.Error> = try { tls.Tls.seal_pair(conn, chal, [], mut chal_tx)?; .Ok(()) } catch { e => .Err(e) }
+                                                            if csres is .Err(_) || (!chal_tx.is_empty() && !write_all_fd(slots[idx].raw_fd, chal_tx.view_of())) {
+                                                                tls.Tls.close(move conn)
+                                                                close_me = true
+                                                            } else {
+                                                                tls_slot_replace(mut tslots[idx], TlsSlot.AwaitingMtls { conn: move conn, nonce_hex, auth_buf: std.bytes.Bytes.new() })
+                                                            }
+                                                        }
+                                                        .None => { tls.Tls.close(move conn); close_me = true }
+                                                    }
+                                                } else {
+                                                    slots[idx].tls_ready = true
+                                                    if peer.alpn == .Some("h2") { negotiated_h2 = true }
+                                                    tls_slot_replace(mut tslots[idx], TlsSlot.Active(move conn))
+                                                }
                                             }
                                             _ => { tls.Tls.close(move conn); close_me = true }
+                                        }
+                                    }
+                                    other => tls_slot_replace(mut tslots[idx], move other)
+                                }
+                            }
+                            if !close_me && (tslots[idx] is .AwaitingMtls { .. }) && !slots[idx].wire_rx.is_empty() {
+                                let taken = std.mem.replace(mut tslots[idx], TlsSlot.Plain)
+                                match move taken {
+                                    .AwaitingMtls { conn, nonce_hex, auth_buf } => {
+                                        let rx_v = vec_from_slice(slots[idx].wire_rx.view_of())
+                                        let tx_v: Vec<u8> = []
+                                        let plain_v: Vec<u8> = []
+                                        let before = rx_v.len()
+                                        let rounds = 0u32
+                                        while rounds < 64u32 && !rx_v.is_empty() {
+                                            let or: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx_v, mut plain_v, mut tx_v)?) } catch { e => .Err(e) }
+                                            rounds = rounds + 1u32
+                                            match or {
+                                                .Ok(.NeedMore) => break
+                                                .Ok(.Data) => {}
+                                                .Ok(.Handled) => {}
+                                                .Ok(.PeerClosed) => { close_me = true; break }
+                                                .Err(_) => { close_me = true; break }
+                                            }
+                                            if auth_buf.len() + plain_v.len() > 65_536u64 { close_me = true; break }
+                                        }
+                                        let used = before - rx_v.len()
+                                        if used > 0u64 { slots[idx].wire_rx.consume(used) }
+                                        if !plain_v.is_empty() { auth_buf.push_bytes(plain_v.view_of()) }
+                                        if !tx_v.is_empty() && !write_all_fd(slots[idx].raw_fd, tx_v.view_of()) { close_me = true }
+                                        if close_me {
+                                            tls.Tls.close(move conn)
+                                        } else {
+                                            let av = auth_buf.view_of()
+                                            let nl_opt: Option<u64> = for i in 0u64..av.len() {
+                                                if av[i] == 10u8 { break .Some(i) }
+                                            } else { .None }
+                                            match nl_opt {
+                                                .None => tls_slot_replace(mut tslots[idx], TlsSlot.AwaitingMtls { conn: move conn, nonce_hex, auth_buf: move auth_buf })
+                                                .Some(nl) => {
+                                                    let line = std.text.from_utf8_lossy(av[0u64..nl]).trim()
+                                                    let parts = line.split(" ")
+                                                    let clen = if parts.len() == 3u64 && parts[0] == "AUTH1" { parse_u64_default(parts[1], 0u64) } else { 0u64 }
+                                                    let slen = if parts.len() == 3u64 && parts[0] == "AUTH1" { parse_u64_default(parts[2], 0u64) } else { 0u64 }
+                                                    if clen == 0u64 || clen > 16_384u64 || slen == 0u64 || slen > 2_048u64 {
+                                                        tls.Tls.close(move conn)
+                                                        close_me = true
+                                                    } else if av.len() < nl + 1u64 + clen + slen {
+                                                        tls_slot_replace(mut tslots[idx], TlsSlot.AwaitingMtls { conn: move conn, nonce_hex, auth_buf: move auth_buf })
+                                                    } else {
+                                                        let total_need = nl + 1u64 + clen + slen
+                                                        let leaf_der = av[(nl + 1u64)..(nl + 1u64 + clen)]
+                                                        let sig = av[(nl + 1u64 + clen)..total_need]
+                                                        let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+                                                        if !verify_mtls_proof(peer_ca_pem.view_of(), leaf_der, sig, nonce_hex, now_s) {
+                                                            tls.Tls.close(move conn)
+                                                            close_me = true
+                                                        } else {
+                                                            let ok_tx: Vec<u8> = []
+                                                            let okr: Result<(), tls.Error> = try { tls.Tls.seal_pair(conn, std.bytes.of_str("OK\n"), [], mut ok_tx)?; .Ok(()) } catch { e => .Err(e) }
+                                                            if okr is .Err(_) || (!ok_tx.is_empty() && !write_all_fd(slots[idx].raw_fd, ok_tx.view_of())) {
+                                                                tls.Tls.close(move conn)
+                                                                close_me = true
+                                                            } else {
+                                                                slots[idx].tls_ready = true
+                                                                if av.len() > total_need {
+                                                                    slots[idx].rx.push_bytes(av[total_need..av.len()])
+                                                                }
+                                                                tls_slot_replace(mut tslots[idx], TlsSlot.Active(move conn))
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     other => tls_slot_replace(mut tslots[idx], move other)
@@ -882,21 +1069,25 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
                 }
 
                 if !close_me && slots[idx].h2.is_some() {
-                    if !process_h2(mut slots[idx], mut tslots[idx], cfg, tls_enabled, mut store, trackers.view_of(), now_ms) {
+                    if !process_h2(mut slots[idx], mut tslots[idx], cfg, tls_enabled, peer_mtls_enabled, mut store, trackers.view_of(), now_ms) {
                         close_me = true
                     }
-                } else if !close_me && !slots[idx].is_sse {
+                } else if !close_me && !slots[idx].is_sse && (!slots[idx].is_tls || slots[idx].tls_ready) {
                     let parsed_done = false
                     while !parsed_done && !close_me {
                         match parse_h1_request(slots[idx].rx.view_of()) {
                             .Some((req, consumed)) => {
                                 slots[idx].rx.consume(consumed)
-                                let rep = handle_request(req, cfg, tls_enabled, mut store, trackers.view_of(), now_ms)
-                                let wire = format_h1_response(rep)
+                                let want_close = req.close_after
+                                let rep = handle_request(req, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers.view_of(), now_ms)
+                                let wire = format_h1_response(rep, want_close)
                                 if !send_slot_bytes(mut slots[idx], mut tslots[idx], wire.view_of()) {
                                     close_me = true
                                 } else if rep.is_sse {
                                     slots[idx].is_sse = true
+                                    parsed_done = true
+                                } else if want_close {
+                                    close_me = true
                                     parsed_done = true
                                 }
                             }

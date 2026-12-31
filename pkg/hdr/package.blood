@@ -1,0 +1,10 @@
+/// Pure sans-I/O (`caps: []`, zero `unsafe`) fixed-memory HDR latency histogram
+/// adapted from `bloodwrk/pkg/stats` for per-service & per-endpoint P50/P95/P99.
+Package {
+    name: "hdr"
+    version: "0.1.1"
+    src: "."
+    deps: []
+    caps: []
+    test_caps: []
+}

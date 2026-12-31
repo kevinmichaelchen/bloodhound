@@ -1,0 +1,515 @@
+/// AWS-LC TLS 1.3 HTTPS client + Ed25519 Peer mTLS 1.3 (`MTLS1`/`AUTH1`/`OK`)
+/// server verification and multi-collector federation client (zero `unsafe`).
+namespace bhserver
+
+priv fn mtls_zeroize(mut buf: Vec<u8>) {
+    for i in 0u64..buf.len() { buf[i] = 0u8 }
+    buf.clear()
+}
+
+priv fn mtls_span_bytes(src: [u8], sp: std.bytes.Span) -> [u8] {
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    if off <= src.len() && len <= src.len() - off { src[off..(off + len)] } else { src[0u64..0u64] }
+}
+
+priv fn mtls_sig_alg_for_pubkey(pk: tls.PublicKey) -> tls.SigAlg {
+    match pk {
+        .Ed25519 { .. } => tls.SigAlg.Ed25519
+        .P256 { .. } => tls.SigAlg.Ecdsa { hash: .Sha256 }
+        .P384 { .. } => tls.SigAlg.Ecdsa { hash: .Sha384 }
+        .Rsa { .. } => tls.SigAlg.RsaPss { hash: .Sha256 }
+    }
+}
+
+priv fn verify_cert_or_proof_sig(
+    alg: tls.SigAlg,
+    pub_key: tls.PublicKey,
+    cert_der: [u8],
+    msg: [u8],
+    sig: [u8],
+) -> bool needs { crypto.Crypto } {
+    if pub_key is .Ed25519 { key: kspan } {
+        let kb = mtls_span_bytes(cert_der, kspan)
+        if kb.len() != 32u64 || sig.len() != 64u64 { return false }
+        let pk32: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { pk32[i] = kb[i] }
+        let sig64: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 { sig64[i] = sig[i] }
+        return crypto.Crypto.ed25519_verify(pk32, msg, sig64)
+    }
+    try {
+        tls.verify_signature(alg, pub_key, cert_der, msg, sig)?
+        true
+    } catch { tls.BadSignature { .. } => false }
+}
+
+/// Verifies a peer's X.509 certificate chain against `ca_pem` and its Ed25519/ECDSA
+/// signature over `"blood-mtls-v1:<nonce_hex>"`.
+pub fn verify_mtls_proof(ca_pem: [u8], leaf_der: [u8], sig: [u8], nonce_hex: str, now_s: i64) -> bool needs { crypto.Crypto } {
+    let ca_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try { .Ok(tls.cfg_chain_pem(ca_pem)?) } catch { e => .Err(e) }
+    let .Ok(ca_chain) = ca_res else { return false }
+    if ca_chain.is_empty() { return false }
+    let leaf_res: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse(leaf_der)?) } catch { e => .Err(e) }
+    let .Ok(leaf) = leaf_res else { return false }
+    if now_s < leaf.not_before || now_s > leaf.not_after { return false }
+
+    let ca_trusted = for ci in 0u64..ca_chain.len() {
+        let ca_der = ca_chain[ci].view_of()
+        let parsed: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse_anchor(ca_der)?) } catch { e => .Err(e) }
+        let .Ok(ca) = parsed else { continue }
+        if !ca.ca { continue }
+        if !std.bytes.eq(mtls_span_bytes(leaf_der, leaf.issuer), mtls_span_bytes(ca_der, ca.subject)) { continue }
+        let ok_chain = verify_cert_or_proof_sig(leaf.sig_alg, ca.key, ca_der, mtls_span_bytes(leaf_der, leaf.tbs), mtls_span_bytes(leaf_der, leaf.signature))
+        if ok_chain { break true }
+    } else {
+        false
+    }
+    if !ca_trusted { return false }
+
+    let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+    let proof_alg = mtls_sig_alg_for_pubkey(leaf.key)
+    verify_cert_or_proof_sig(proof_alg, leaf.key, leaf_der, transcript, sig)
+}
+
+pub fn mtls_random_nonce_hex() -> Option<str> needs { std.sys.Random } {
+    let raw_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(32u64)?) } catch { e => .Err(e) }
+    let .Ok(raw) = raw_res else { return .None }
+    if raw.len() != 32u64 { return .None }
+    .Some(to_hex_lower(raw.view_of()))
+}
+
+pub fn extract_cert_dns_names(leaf_der: [u8]) -> Vec<str> {
+    let names: Vec<str> = []
+    let cert_res: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse(leaf_der)?) } catch { e => .Err(e) }
+    let .Ok(cert) = cert_res else { return names }
+    let .Some(san_span) = cert.san else { return names }
+    let s_off = san_span.off.to_u64()
+    let s_len = san_span.len.to_u64()
+    if s_off > leaf_der.len() || s_len > leaf_der.len() - s_off { return names }
+    let san_bytes = leaf_der[s_off..(s_off + s_len)]
+    let rd = tls.DerReader.new(san_bytes)
+    while !rd.done() {
+        let item_res: Result<tls.DerItem, tls.BadDer> = try { .Ok(rd.next(san_bytes)?) } catch { e => .Err(e) }
+        let .Ok(item) = item_res else { break }
+        let b_off = item.body.off.to_u64()
+        let b_len = item.body.len.to_u64()
+        if item.tag == 0x82u8 && b_off <= san_bytes.len() && b_len <= san_bytes.len() - b_off && b_len > 0u64 {
+            let dns = std.text.from_utf8_lossy(san_bytes[b_off..(b_off + b_len)])
+            if !dns.is_empty() { names.push(dns) }
+        }
+    }
+    names
+}
+
+priv fn parse_ed25519_sk_from_pem(key_pem: [u8]) -> Option<crypto.ed25519.SecretKey> {
+    let text = std.text.from_utf8_lossy(key_pem)
+    let lines = text.split("\n")
+    let b64 = std.bytes.Bytes.with_capacity(128u64)
+    let in_blk = false
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln == "-----BEGIN PRIVATE KEY-----" { in_blk = true; continue }
+        if ln == "-----END PRIVATE KEY-----" { break }
+        if in_blk && !ln.is_empty() { b64.push_str(ln) }
+    }
+    if b64.is_empty() { return .None }
+    let der = std.buf.new<u8>()
+    let ok_dec = try {
+        let _ = std.enc.base64_decode(b64.view_of(), std.enc.Base64.Standard, mut der)?
+        true
+    } catch { std.Malformed { .. } => false }
+    b64.zeroize()
+    let der_v: Vec<u8> = Vec { items: der }
+    defer { mtls_zeroize(mut der_v) }
+    if !ok_dec || der_v.len() != 48u64 { return .None }
+    let prefix: [u8; 16] = [0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8]
+    for pi in 0u64..16u64 {
+        if der_v[pi] != prefix[pi] { return .None }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for si in 0u64..32u64 { seed[si] = der_v[16u64 + si] }
+    let sk_res: Result<crypto.ed25519.SecretKey, crypto.Error> = try {
+        .Ok(crypto.ed25519.SecretKey.from_bytes(seed)?)
+    } catch { e => .Err(e) }
+    std.mem.volatile_zero(mut seed)
+    match move sk_res {
+        .Ok(sk) => .Some(move sk)
+        .Err(_) => .None
+    }
+}
+
+priv fn tls_client_seal_all(conn: tls.Conn, plain: [u8], mut out: std.bytes.Bytes) -> bool needs { tls.Tls } {
+    let tx_v: Vec<u8> = []
+    let off = 0u64
+    while off < plain.len() {
+        let rem = plain.len() - off
+        let n = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let sres: Result<(), tls.Error> = try { tls.Tls.seal_pair(conn, plain[off..(off + n)], [], mut tx_v)?; .Ok(()) } catch { e => .Err(e) }
+        if sres is .Err(_) { return false }
+        off = off + n
+    }
+    if !tx_v.is_empty() { out.push_bytes(tx_v.view_of()) }
+    true
+}
+
+priv fn tls_client_send_buf(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if out.len() == 0u64 { return true }
+    let ok = try { std.sys.Net.send(fd, out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    out.clear()
+    ok
+}
+
+priv fn tls_client_read_line(
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    mut wire_rx: std.bytes.Bytes,
+    mut plain_rx: std.bytes.Bytes,
+    mut wire_tx: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Net, tls.Tls } {
+    let loops = 0u32
+    while loops < 64u32 {
+        loops = loops + 1u32
+        let pv = plain_rx.view_of()
+        for i in 0u64..pv.len() {
+            if pv[i] == 10u8 {
+                let line = std.text.from_utf8_lossy(pv[0u64..i])
+                plain_rx.consume(i + 1u64)
+                return .Some(line)
+            }
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut wire_rx, 8192u64)? } catch { std.sys.IoError { .. } => return .None }
+        if n == 0u64 { return .None }
+        let rx_v = vec_from_slice(wire_rx.view_of())
+        let plain_v: Vec<u8> = []
+        let tx_v: Vec<u8> = []
+        let before_rx = rx_v.len()
+        let ok = true
+        while !rx_v.is_empty() {
+            let ores: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx_v, mut plain_v, mut tx_v)?) } catch { e => .Err(e) }
+            if !tx_v.is_empty() {
+                wire_tx.push_bytes(tx_v.view_of())
+                tx_v.clear()
+                if !tls_client_send_buf(fd, mut wire_tx) { ok = false; break }
+            }
+            match ores {
+                .Ok(.NeedMore) => break
+                .Ok(.Data) => {}
+                .Ok(.Handled) => {}
+                .Ok(.PeerClosed) => { ok = false; break }
+                .Err(_) => { ok = false; break }
+            }
+        }
+        let consumed = before_rx - rx_v.len()
+        if consumed > 0u64 { wire_rx.consume(consumed) }
+        if !plain_v.is_empty() { plain_rx.push_bytes(plain_v.view_of()) }
+        if !ok { return .None }
+    }
+    .None
+}
+
+priv fn load_client_trust_store(ca_path: str) -> Option<tls.TrustStore> needs { std.sys.Fs, std.sys.TlsRoots } {
+    if !ca_path.is_empty() {
+        let pem = try { std.sys.Fs.read(ca_path)? } catch { std.sys.IoError { .. } => return .None }
+        let r: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.from_pem(pem)?) } catch { e => .Err(e) }
+        match move r {
+            .Ok(ts) => return .Some(move ts)
+            .Err(_) => return .None
+        }
+    }
+    let sys_r: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.system()?) } catch { e => .Err(e) }
+    match move sys_r {
+        .Ok(ts) => .Some(move ts)
+        .Err(_) => .None
+    }
+}
+
+priv fn h1_response_complete(raw: [u8]) -> bool {
+    let .Some(hend) = find_header_end(raw) else { return false }
+    let head = std.text.from_utf8_lossy(raw[0u64..hend])
+    let lines = head.split("\r\n")
+    for i in 1u64..lines.len() {
+        let lb = std.bytes.of_str(lines[i])
+        let col: Option<u64> = for j in 0u64..lb.len() {
+            if lb[j] == 58u8 { break .Some(j) }
+        } else { .None }
+        if col is .Some(ci) {
+            let k = ascii_lower(std.text.from_utf8_lossy(lb[0u64..ci]).trim())
+            if k == "content-length" {
+                let v = std.text.from_utf8_lossy(lb[(ci + 1u64)..lb.len()]).trim()
+                let cl = parse_u64_default(v, 0u64)
+                return raw.len() >= hend + 4u64 + cl
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_http_response_bytes(raw: [u8]) -> SimpleHttpResp {
+    let .Some(hend) = find_header_end(raw) else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "malformed HTTP response" }
+    }
+    let head = std.text.from_utf8_lossy(raw[0u64..hend])
+    let first_line = head.split("\r\n")[0]
+    let fparts = first_line.split(" ")
+    if fparts.len() < 2u64 {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "missing status code" }
+    }
+    let code = try { std.num.parse_i64(fparts[1])? } catch {
+        std.Malformed { .. } => 0i64
+        std.Overflow { .. } => 0i64
+    }
+    let body_start = hend + 4u64
+    let rbody = if body_start < raw.len() { std.text.from_utf8_lossy(raw[body_start..raw.len()]) } else { "" }
+    SimpleHttpResp { ok: code >= 200i64 && code < 300i64, status: code, body: rbody, error: "" }
+}
+
+pub struct TlsClientOpts {
+    pub ca_path: str
+    pub cert_path: str
+    pub key_path: str
+    pub sni_override: str
+}
+
+/// Executes an HTTPS (AWS-LC TLS 1.3) HTTP/1.1 request, optionally completing
+/// `MTLS1`/`AUTH1`/`OK` Ed25519 Peer mTLS mutual authentication when `opts.cert_path` & `opts.key_path` are set.
+pub fn https_exchange_raw(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    extra_headers: str,
+    body: [u8],
+    opts: TlsClientOpts,
+) -> SimpleHttpResp needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let .Some(addr) = parse_socket_addr(host, port) else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "cannot resolve host: ${host}" }
+    }
+    let .Some(roots) = load_client_trust_store(opts.ca_path) else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "failed to load TLS trust store" }
+    }
+    let .Some(seed) = random_seed32() else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "RNG failed" }
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?)
+    } catch { e => .Err(e) }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(_) => return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS connect failed" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let sni = if !opts.sni_override.is_empty() {
+        opts.sni_override.clone()
+    } else if host == "127.0.0.1" {
+        "localhost"
+    } else {
+        host.clone()
+    }
+    let now_ts = std.sys.Clock.wall()
+    let wire_rx = std.bytes.Bytes.with_capacity(8192u64)
+    let wire_tx = std.bytes.Bytes.with_capacity(8192u64)
+    let plain_rx = std.bytes.Bytes.with_capacity(8192u64)
+
+    let shared_roots = std.sync.Shared.new(move roots)
+    let conn_res: Result<tls.Conn, tls.Error> = try {
+        .Ok(tls.Tls.open_client(tls.ServerName.Dns { name: sni }, shared_roots, [], [], seed, now_ts)?)
+    } catch { e => .Err(e) }
+    std.sync.Shared.release(move shared_roots)
+    let .Ok(conn) = move conn_res else {
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS client init failed" }
+    }
+
+    let established = loop {
+        let rx_v = vec_from_slice(wire_rx.view_of())
+        let tx_v: Vec<u8> = []
+        let before_rx = rx_v.len()
+        let sres: Result<tls.Step, tls.Error> = try { .Ok(tls.Tls.step(conn, mut rx_v, mut tx_v)?) } catch { e => .Err(e) }
+        let consumed = before_rx - rx_v.len()
+        if consumed > 0u64 { wire_rx.consume(consumed) }
+        if !tx_v.is_empty() {
+            wire_tx.push_bytes(tx_v.view_of())
+            if !tls_client_send_buf(fd, mut wire_tx) { break false }
+        }
+        match sres {
+            .Ok(.Established { .. }) => break true
+            .Ok(.NeedMore) => {
+                let n = try { std.sys.Net.recv_upto(fd, mut wire_rx, 8192u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break false }
+                continue
+            }
+            _ => break false
+        }
+    }
+    if !established {
+        tls.Tls.close(move conn)
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS 1.3 handshake failed" }
+    }
+
+    // Optional Ed25519 Peer mTLS 1.3 challenge-response (`MTLS1` -> `AUTH1` -> `OK`)
+    if !opts.cert_path.is_empty() && !opts.key_path.is_empty() {
+        let cert_pem = try { std.sys.Fs.read(opts.cert_path)? } catch {
+            std.sys.IoError { .. } => { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "cannot read peer_cert" } }
+        }
+        let key_pem = try { std.sys.Fs.read(opts.key_path)? } catch {
+            std.sys.IoError { .. } => { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "cannot read peer_key" } }
+        }
+        let ed25519_sk_opt = parse_ed25519_sk_from_pem(key_pem)
+        let empty_names: Vec<str> = []
+        let cid_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
+            .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, move empty_names)?)
+        } catch { e => .Err(e) }
+        mtls_zeroize(mut key_pem)
+        let .Ok(cid) = move cid_res else {
+            if move ed25519_sk_opt is .Some(sk) { sk.wipe() }
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "invalid peer_cert/peer_key" }
+        }
+        defer {
+            cid.wipe()
+            if move ed25519_sk_opt is .Some(sk) { sk.wipe() }
+        }
+        if cid.chain.is_empty() {
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "empty peer cert chain" }
+        }
+        let .Some(chal) = tls_client_read_line(fd, conn, mut wire_rx, mut plain_rx, mut wire_tx) else {
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "missing MTLS1 challenge" }
+        }
+        if !chal.starts_with("MTLS1 ") {
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "unexpected peer challenge" }
+        }
+        let cb = std.bytes.of_str(chal)
+        let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
+        let transcript = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+        let sig: Vec<u8> = if ed25519_sk_opt is .Some(ed_sk) {
+            let sres: Result<crypto.ed25519.Signature, crypto.Error> = try { .Ok(ed_sk.sign(transcript)?) } catch { e => .Err(e) }
+            let .Ok(esig) = sres else { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "ed25519 sign failed" } }
+            let s64 = esig.to_bytes()
+            vec_from_slice(s64[0u64..64u64])
+        } else {
+            let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(cid.key.sign(transcript)?) } catch { e => .Err(e) }
+            let .Ok(s) = sig_res else { tls.Tls.close(move conn); return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "peer sign failed" } }
+            s
+        }
+        let leaf_der = cid.chain[0].view_of()
+        let auth_buf = std.bytes.Bytes.with_capacity(32u64 + leaf_der.len() + sig.len())
+        auth_buf.push_str("AUTH1 ${leaf_der.len()} ${sig.len()}\n")
+        auth_buf.push_bytes(leaf_der)
+        auth_buf.push_bytes(sig.view_of())
+        if !tls_client_seal_all(conn, auth_buf.view_of(), mut wire_tx) || !tls_client_send_buf(fd, mut wire_tx) {
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "failed sending AUTH1" }
+        }
+        let .Some(ok_line) = tls_client_read_line(fd, conn, mut wire_rx, mut plain_rx, mut wire_tx) else {
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "peer rejected mTLS auth" }
+        }
+        if ok_line.trim() != "OK" {
+            tls.Tls.close(move conn)
+            return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "peer mTLS auth denied" }
+        }
+    }
+
+    let head = if !body.is_empty() {
+        "${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nUser-Agent: bloodhound/${otlp.BLOODHOUND_VERSION}\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    } else {
+        "${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nUser-Agent: bloodhound/${otlp.BLOODHOUND_VERSION}\r\n${extra_headers}Connection: close\r\n\r\n"
+    }
+    if !tls_client_seal_all(conn, std.bytes.of_str(head), mut wire_tx) {
+        tls.Tls.close(move conn)
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS write head failed" }
+    }
+    if !body.is_empty() && !tls_client_seal_all(conn, body, mut wire_tx) {
+        tls.Tls.close(move conn)
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS write body failed" }
+    }
+    if !tls_client_send_buf(fd, mut wire_tx) {
+        tls.Tls.close(move conn)
+        return SimpleHttpResp { ok: false, status: 0i64, body: "", error: "TLS socket flush failed" }
+    }
+
+    let done = false
+    let max_bytes = 524_288u64
+    while !done && plain_rx.len() < max_bytes {
+        let n = try { std.sys.Net.recv_upto(fd, mut wire_rx, 8192u64)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+        let rx_v = vec_from_slice(wire_rx.view_of())
+        let plain_v: Vec<u8> = []
+        let tx_v: Vec<u8> = []
+        let before_rx = rx_v.len()
+        while !rx_v.is_empty() {
+            let ores: Result<tls.Opened, tls.Error> = try { .Ok(tls.Tls.open_record(conn, mut rx_v, mut plain_v, mut tx_v)?) } catch { e => .Err(e) }
+            if !tx_v.is_empty() {
+                wire_tx.push_bytes(tx_v.view_of())
+                tx_v.clear()
+                let _ = tls_client_send_buf(fd, mut wire_tx)
+            }
+            match ores {
+                .Ok(.NeedMore) => break
+                .Ok(.Data) => {}
+                .Ok(.Handled) => {}
+                .Ok(.PeerClosed) => { done = true; break }
+                .Err(_) => { done = true; break }
+            }
+        }
+        let consumed = before_rx - rx_v.len()
+        if consumed > 0u64 { wire_rx.consume(consumed) }
+        if !plain_v.is_empty() { plain_rx.push_bytes(plain_v.view_of()) }
+        if h1_response_complete(plain_rx.view_of()) { break }
+    }
+    let close_v: Vec<u8> = []
+    let _ = tls.Tls.close_notify(move conn, mut close_v)
+    if !close_v.is_empty() {
+        wire_tx.push_bytes(close_v.view_of())
+        let _ = tls_client_send_buf(fd, mut wire_tx)
+    }
+
+    parse_http_response_bytes(plain_rx.view_of())
+}
+
+/// Queries all configured `federation_peers` (`/api/overview`) over Ed25519 Peer mTLS 1.3
+/// (when `peer_ca`+`peer_cert`+`peer_key` are configured) or HTTPS/HTTP, returning a fleet JSON rollup.
+pub fn query_federation_json(
+    cfg: bhconfig.Config,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let mtls_active = !cfg.peer_ca.is_empty() && !cfg.peer_cert.is_empty() && !cfg.peer_key.is_empty()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"mtls\":${mtls_active},\"peers\":[")
+    for i in 0u64..cfg.federation_peers.len() {
+        let peer = cfg.federation_peers[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        let t0 = now_epoch_ms()
+        let resp = if mtls_active {
+            let norm = if peer.starts_with("https://") || peer.starts_with("http://") { peer } else { "https://${peer}" }
+            match parse_url(norm) {
+                .Some(u) => {
+                    let topts = TlsClientOpts { ca_path: cfg.peer_ca.clone(), cert_path: cfg.peer_cert.clone(), key_path: cfg.peer_key.clone(), sni_override: cfg.peer_sni.clone() }
+                    https_exchange_raw(u.host, u.port, "GET", "/api/overview", "", [], topts)
+                }
+                .None => SimpleHttpResp { ok: false, status: 0i64, body: "", error: "invalid peer address" }
+            }
+        } else {
+            let norm = if peer.starts_with("https://") || peer.starts_with("http://") { peer } else { "http://${peer}" }
+            http_exchange_raw("GET", "${norm}/api/overview", "", [], cfg.ca_cert, cfg.peer_sni)
+        }
+        let lat = now_epoch_ms() - t0
+        out.push_str("{\"peer\":\"")
+        out.push_str(otlp.json_escape(peer))
+        out.push_str("\",\"ok\":${resp.ok},\"status\":${resp.status},\"latency_ms\":${lat},\"mtls\":${mtls_active}")
+        if resp.ok && resp.body.trim().starts_with("{") {
+            out.push_str(",\"overview\":")
+            out.push_str(resp.body.trim())
+        } else {
+            out.push_str(",\"error\":\"")
+            out.push_str(otlp.json_escape(resp.error))
+            out.push_str("\"")
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}

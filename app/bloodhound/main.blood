@@ -21,23 +21,39 @@ priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
     .Some((host, p.to_u16()))
 }
 
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.trim().is_empty() { return out }
+    let parts = s.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("bloodhound ${otlp.BLOODHOUND_VERSION} — Pure-Blood Observability, Tracing, Metrics & Alerting")
     out_ln("Usage:")
     out_ln("  bloodhound server [--config bloodhound.toml] [--listen 127.0.0.1:4318] [--data ./bloodhound_data]")
-    out_ln("                    [--ingest-token TOK] [--tls-cert cert.pem --tls-key key.pem]")
+    out_ln("                    [--ingest-token TOK] [--readonly-ui] [--tls-cert cert.pem --tls-key key.pem]")
+    out_ln("                    [--ca-cert ca.pem] [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
+    out_ln("                    [--federation-peers h1:p1,h2:p2] [--b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots]")
+    out_ln("                    [--b4-access-key AK --b4-secret-key SK --snapshot-interval-sec 300]")
     out_ln("                    [--retention-hours 24] [--max-rows 50000] [--webhook-url http://...]")
-    out_ln("  bloodhound query  <overview|traces|metrics|logs|monitors|alerts> [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound query  <overview|endpoints|traces|metrics|logs|monitors|alerts|federation> [--target 127.0.0.1:4318]")
     out_ln("  bloodhound --top  [--target 127.0.0.1:4318]")
     out_ln("  bloodhound --version")
 }
 
 pub fn main() -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
 } {
     provide {
         tls.awslc.Sys,
         tls.awslc.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         std.os.Libc,
@@ -48,8 +64,8 @@ pub fn main() -> u8 needs {
 }
 
 priv fn run_main(args: Vec<str>) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
-    tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+    tls.Tls, crypto.Crypto, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage()
@@ -136,10 +152,38 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             cfg.data_dir = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--ingest-token" && j + 1u64 < args.len() {
             cfg.ingest_token = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--readonly-ui" {
+            cfg.readonly_ui = true; j = j + 1u64
         } else if a == "--tls-cert" && j + 1u64 < args.len() {
             cfg.tls_cert = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--tls-key" && j + 1u64 < args.len() {
             cfg.tls_key = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--ca-cert" && j + 1u64 < args.len() {
+            cfg.ca_cert = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--peer-ca" && j + 1u64 < args.len() {
+            cfg.peer_ca = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--peer-cert" && j + 1u64 < args.len() {
+            cfg.peer_cert = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--peer-key" && j + 1u64 < args.len() {
+            cfg.peer_key = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--peer-sni" && j + 1u64 < args.len() {
+            cfg.peer_sni = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--federation-peers" && j + 1u64 < args.len() {
+            cfg.federation_peers = split_csv(args[j + 1u64]); j = j + 2u64
+        } else if (a == "--b4" || a == "--b4-endpoint") && j + 1u64 < args.len() {
+            cfg.b4_endpoint = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--b4-bucket" && j + 1u64 < args.len() {
+            cfg.b4_bucket = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--b4-access-key" && j + 1u64 < args.len() {
+            cfg.b4_access_key = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--b4-secret-key" && j + 1u64 < args.len() {
+            cfg.b4_secret_key = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--snapshot-interval-sec" && j + 1u64 < args.len() {
+            let v = try { std.num.parse_u64(args[j + 1u64])? } catch {
+                std.Malformed { .. } => cfg.snapshot_interval_sec
+                std.Overflow { .. } => cfg.snapshot_interval_sec
+            }
+            cfg.snapshot_interval_sec = v; j = j + 2u64
         } else if a == "--webhook-url" && j + 1u64 < args.len() {
             cfg.webhook_url = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--retention-hours" && j + 1u64 < args.len() {

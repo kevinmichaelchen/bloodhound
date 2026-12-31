@@ -12,6 +12,7 @@ pub struct StoreStats {
     pub logs_ingested: u64
     pub alerts_recorded: u64
     pub prunes_total: u64
+    pub snapshots_uploaded: u64
     pub db_size_bytes: u64
 }
 
@@ -27,6 +28,10 @@ pub linear struct Store {
     pub logs_ingested: u64
     pub alerts_recorded: u64
     pub prunes_total: u64
+    pub snapshots_uploaded: u64
+    pub last_snapshot_ms: i64
+    pub last_snapshot_key: str
+    pub last_snapshot_blake3: str
 }
 
 priv fn ensure_dir(path: str) needs { std.sys.Fs } {
@@ -117,12 +122,28 @@ pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } f
         logs_ingested: 0u64,
         alerts_recorded: 0u64,
         prunes_total: 0u64,
+        snapshots_uploaded: 0u64,
+        last_snapshot_ms: 0i64,
+        last_snapshot_key: "",
+        last_snapshot_blake3: "",
     }
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { db, .. } = s
     db.close()
+}
+
+/// Flushes WAL pages into the main `.sqlite` file so cold snapshot reads are self-contained.
+pub fn Store.checkpoint_for_snapshot(mut s: Store) needs { std.sys.Fs } {
+    let _ = exec_ok(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)")
+}
+
+pub fn Store.record_snapshot(mut s: Store, ts_ms: i64, key: str, blake3_hex: str) {
+    s.snapshots_uploaded = s.snapshots_uploaded + 1u64
+    s.last_snapshot_ms = ts_ms
+    s.last_snapshot_key = key.clone()
+    s.last_snapshot_blake3 = blake3_hex.clone()
 }
 
 pub fn Store.stats(s: Store) -> StoreStats needs { std.sys.Fs } {
@@ -133,6 +154,7 @@ pub fn Store.stats(s: Store) -> StoreStats needs { std.sys.Fs } {
         logs_ingested: s.logs_ingested,
         alerts_recorded: s.alerts_recorded,
         prunes_total: s.prunes_total,
+        snapshots_uploaded: s.snapshots_uploaded,
         db_size_bytes: sz,
     }
 }
@@ -272,15 +294,121 @@ pub fn Store.query_overview_json(mut s: Store, since_ms: i64) -> str needs { std
             let avg_us = val_f64(row.vals[3])
             let max_us = val_i64(row.vals[4])
             let err_pct = if cnt > 0i64 { (errs.to_f64() * 100.0) / cnt.to_f64() } else { 0.0 }
+            let h = hdr.HdrHistogram.new()
+            let dp: Vec<bsqlite.OwnedVal> = [txt(svc), .Int(since_ms)]
+            let drs = s.db.query_params(
+                "SELECT duration_us FROM spans WHERE service = ?1 AND ts_ms >= ?2 ORDER BY id DESC LIMIT 4096",
+                dp.view_of(),
+            )?
+            for di in 0u64..drs.rows.len() {
+                if !drs.rows[di].vals.is_empty() {
+                    let dur = val_i64(drs.rows[di].vals[0])
+                    h.record(if dur > 0i64 { dur.to_u64() } else { 0u64 })
+                }
+            }
+            let sum = h.summarize()
             if i > 0u64 { out.push_byte(44u8) }
             out.push_str("{\"service\":\"")
             out.push_str(otlp.json_escape(svc))
-            out.push_str("\",\"spans\":${cnt},\"errors\":${errs},\"error_rate_pct\":${err_pct},\"avg_us\":${avg_us},\"max_us\":${max_us}}")
+            out.push_str("\",\"spans\":${cnt},\"errors\":${errs},\"error_rate_pct\":${err_pct},\"avg_us\":${avg_us},\"p50_us\":${sum.p50_us},\"p95_us\":${sum.p95_us},\"p99_us\":${sum.p99_us},\"max_us\":${max_us}}")
         }
         .Ok(true)
     } catch { e => .Err(e) }
     let st = s.stats()
-    out.push_str("],\"totals\":{\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"db_size_bytes\":${st.db_size_bytes}}}")
+    out.push_str("],\"totals\":{\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"db_size_bytes\":${st.db_size_bytes}}}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns per-endpoint (`service` + `name`) Golden Signals + HDR P50/P95/P99 latency percentiles.
+pub fn Store.query_endpoints_json(mut s: Store, service_filter: str, since_ms: i64, limit: u64) -> str needs { std.sys.Fs } {
+    let lim = if limit == 0u64 || limit > 200u64 { 50u64 } else { limit }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"endpoints\":[")
+    let _res: Result<bool, bsqlite.Error> = try {
+        let rs = if service_filter.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(since_ms), .Int(lim.to_i64())]
+            s.db.query_params(
+                "SELECT service, name, COUNT(*) AS cnt, SUM(CASE WHEN status_code = 2 THEN 1 ELSE 0 END) AS errs, AVG(duration_us), MAX(duration_us) FROM spans WHERE ts_ms >= ?1 GROUP BY service, name ORDER BY cnt DESC LIMIT ?2",
+                p.view_of(),
+            )?
+        } else {
+            let p: Vec<bsqlite.OwnedVal> = [txt(service_filter), .Int(since_ms), .Int(lim.to_i64())]
+            s.db.query_params(
+                "SELECT service, name, COUNT(*) AS cnt, SUM(CASE WHEN status_code = 2 THEN 1 ELSE 0 END) AS errs, AVG(duration_us), MAX(duration_us) FROM spans WHERE service = ?1 AND ts_ms >= ?2 GROUP BY service, name ORDER BY cnt DESC LIMIT ?3",
+                p.view_of(),
+            )?
+        }
+        for i in 0u64..rs.rows.len() {
+            let row = rs.rows[i]
+            if row.vals.len() < 6u64 { continue }
+            let svc = val_str(row.vals[0])
+            let ep = val_str(row.vals[1])
+            let cnt = val_i64(row.vals[2])
+            let errs = val_i64(row.vals[3])
+            let avg_us = val_f64(row.vals[4])
+            let max_us = val_i64(row.vals[5])
+            let err_pct = if cnt > 0i64 { (errs.to_f64() * 100.0) / cnt.to_f64() } else { 0.0 }
+            let h = hdr.HdrHistogram.new()
+            let dp: Vec<bsqlite.OwnedVal> = [txt(svc), txt(ep), .Int(since_ms)]
+            let drs = s.db.query_params(
+                "SELECT duration_us FROM spans WHERE service = ?1 AND name = ?2 AND ts_ms >= ?3 ORDER BY id DESC LIMIT 2048",
+                dp.view_of(),
+            )?
+            for di in 0u64..drs.rows.len() {
+                if !drs.rows[di].vals.is_empty() {
+                    let dur = val_i64(drs.rows[di].vals[0])
+                    h.record(if dur > 0i64 { dur.to_u64() } else { 0u64 })
+                }
+            }
+            let sum = h.summarize()
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"service\":\"")
+            out.push_str(otlp.json_escape(svc))
+            out.push_str("\",\"endpoint\":\"")
+            out.push_str(otlp.json_escape(ep))
+            out.push_str("\",\"spans\":${cnt},\"errors\":${errs},\"error_rate_pct\":${err_pct},\"avg_us\":${avg_us},\"p50_us\":${sum.p50_us},\"p95_us\":${sum.p95_us},\"p99_us\":${sum.p99_us},\"max_us\":${max_us}}")
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders Prometheus 0.0.4 lines for per-service HDR latency percentiles (`quantile="0.5|0.95|0.99"`).
+pub fn Store.export_service_hdr_prom(mut s: Store, since_ms: i64) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let p: Vec<bsqlite.OwnedVal> = [.Int(since_ms)]
+    let _res: Result<bool, bsqlite.Error> = try {
+        let rs = s.db.query_params(
+            "SELECT DISTINCT service FROM spans WHERE ts_ms >= ?1 ORDER BY service LIMIT 32",
+            p.view_of(),
+        )?
+        if !rs.rows.is_empty() {
+            out.push_str("# TYPE bloodhound_service_latency_us gauge\n")
+        }
+        for i in 0u64..rs.rows.len() {
+            if rs.rows[i].vals.is_empty() { continue }
+            let svc = val_str(rs.rows[i].vals[0])
+            let h = hdr.HdrHistogram.new()
+            let dp: Vec<bsqlite.OwnedVal> = [txt(svc), .Int(since_ms)]
+            let drs = s.db.query_params(
+                "SELECT duration_us FROM spans WHERE service = ?1 AND ts_ms >= ?2 ORDER BY id DESC LIMIT 4096",
+                dp.view_of(),
+            )?
+            for di in 0u64..drs.rows.len() {
+                if !drs.rows[di].vals.is_empty() {
+                    let dur = val_i64(drs.rows[di].vals[0])
+                    h.record(if dur > 0i64 { dur.to_u64() } else { 0u64 })
+                }
+            }
+            let sum = h.summarize()
+            let esvc = otlp.json_escape(svc)
+            out.push_str("bloodhound_service_latency_us{service=\"${esvc}\",quantile=\"0.5\"} ${sum.p50_us}\n")
+            out.push_str("bloodhound_service_latency_us{service=\"${esvc}\",quantile=\"0.95\"} ${sum.p95_us}\n")
+            out.push_str("bloodhound_service_latency_us{service=\"${esvc}\",quantile=\"0.99\"} ${sum.p99_us}\n")
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -564,6 +692,12 @@ test "store persists spans, metrics, logs, and alerts in bsqlite" {
             assert wf.contains("petard")
             let ov = s.query_overview_json(0i64)
             assert ov.contains("\"spans_ingested\":2")
+            assert ov.contains("\"p50_us\":")
+            assert ov.contains("\"p95_us\":")
+            assert ov.contains("\"p99_us\":")
+            let eps = s.query_endpoints_json("", 0i64, 10u64)
+            assert eps.contains("GET /api/counter")
+            assert eps.contains("\"p99_us\":")
             s.close()
         }
     }

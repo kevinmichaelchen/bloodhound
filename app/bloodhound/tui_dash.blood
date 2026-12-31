@@ -21,6 +21,8 @@ pub struct TopState {
     pub metrics_ingested: u64
     pub logs_ingested: u64
     pub alerts_recorded: u64
+    pub snapshots_uploaded: u64
+    pub readonly_ui: bool
     pub db_size_bytes: u64
     pub notice: str
 }
@@ -35,6 +37,8 @@ pub fn TopState.new(target: str) -> TopState {
         metrics_ingested: 0u64,
         logs_ingested: 0u64,
         alerts_recorded: 0u64,
+        snapshots_uploaded: 0u64,
+        readonly_ui: false,
         db_size_bytes: 0u64,
         notice: "live (500ms refresh) — q quit, r refresh",
     }
@@ -50,10 +54,12 @@ pub fn TopState.apply_health_json(mut st: TopState, json_text: str) {
             let vk = f.value.kind()?
             if k == "version" && (vk is .Str) { st.version = f.value.as_str()? }
             else if k == "tls" && (vk is .Bool) { st.tls_enabled = f.value.as_bool()? }
+            else if k == "readonly_ui" && (vk is .Bool) { st.readonly_ui = f.value.as_bool()? }
             else if k == "spans_ingested" && (vk is .Number) { st.spans_ingested = f.value.as_i64()?.to_u64() }
             else if k == "metrics_ingested" && (vk is .Number) { st.metrics_ingested = f.value.as_i64()?.to_u64() }
             else if k == "logs_ingested" && (vk is .Number) { st.logs_ingested = f.value.as_i64()?.to_u64() }
             else if k == "alerts_recorded" && (vk is .Number) { st.alerts_recorded = f.value.as_i64()?.to_u64() }
+            else if k == "snapshots_uploaded" && (vk is .Number) { st.snapshots_uploaded = f.value.as_i64()?.to_u64() }
             else if k == "db_size_bytes" && (vk is .Number) { st.db_size_bytes = f.value.as_i64()?.to_u64() }
         }
         true
@@ -63,7 +69,9 @@ pub fn TopState.apply_health_json(mut st: TopState, json_text: str) {
     if ok { st.connected = true }
 }
 
-priv fn poll_health(mut st: TopState, host: str, port: u16) needs { std.sys.Net } {
+priv fn poll_health(mut st: TopState, host: str, port: u16) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto
+} {
     let resp = bhserver.http_request("GET", "http://${host}:${port}/health", "")
     if resp.ok {
         st.apply_health_json(resp.body)
@@ -89,8 +97,9 @@ pub fn draw_bloodhound_dashboard(st: TopState, mut v: tui.View<TopMsg>) {
             v.row(tui.Box { gap: 2u8 }) { mut v =>
                 v.text("bloodhound --top", tui.TextOptions { foreground: th.title.foreground, bold: true })
                 v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
-                v.text("OTLP + PROM + LOGS", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+                v.text("OTLP + HDR + PROM + LOGS", tui.TextOptions { foreground: th.accent.foreground, bold: true })
                 if st.tls_enabled { v.text("AWS-LC TLS 1.3", tui.TextOptions { foreground: th.ok.foreground, bold: true }) }
+                if st.readonly_ui { v.text("READ-ONLY", tui.TextOptions { foreground: th.danger.foreground, bold: true }) }
             }
             v.row(tui.Box { gap: 2u8 }) { mut v =>
                 v.text_untrusted(st.target, tui.TextOptions { foreground: th.accent.foreground })
@@ -105,22 +114,23 @@ pub fn draw_bloodhound_dashboard(st: TopState, mut v: tui.View<TopMsg>) {
                 draw_kpi(mut v, "METRICS", "${st.metrics_ingested}", th.text.foreground)
                 draw_kpi(mut v, "LOGS", "${st.logs_ingested}", th.ok.foreground)
                 draw_kpi(mut v, "ALERTS", "${st.alerts_recorded}", th.danger.foreground)
+                draw_kpi(mut v, "B4 SNAPS", "${st.snapshots_uploaded}", th.ok.foreground)
                 draw_kpi(mut v, "DB KB", "${st.db_size_bytes / 1024u64}", th.accent.foreground)
             }
         }
 
         v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
             v.text("OBSERVABILITY ENGINE", tui.TextOptions { foreground: th.title.foreground, bold: true })
-            v.text("Ingest: POST /v1/traces, /v1/metrics, /v1/logs (OTLP/HTTP JSON + NDJSON)", tui.TextOptions { foreground: th.text.foreground })
-            v.text("Web UI: http://${st.target}/  ·  Prometheus Self-Metrics: /metrics", tui.TextOptions { foreground: th.accent.foreground })
+            v.text("Ingest: POST /v1/traces, /v1/metrics, /v1/logs · Archive: POST /api/snapshot", tui.TextOptions { foreground: th.text.foreground })
+            v.text("Web UI: http://${st.target}/  ·  HDR Endpoints: /api/endpoints  ·  Metrics: /metrics", tui.TextOptions { foreground: th.accent.foreground })
             v.text(st.notice, tui.TextOptions { foreground: th.quiet.foreground })
         }
     }
 }
 
 pub fn run_top_dashboard(host: str, port: u16) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio,
-    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+    tls.Tls, crypto.Crypto, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     let run_cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: true, probes: true, tick_ms: 500u64, title: "bloodhound --top" }
     let host_term = tui.open_host(run_cfg)

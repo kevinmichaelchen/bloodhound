@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""End-to-end verification probe for `target/bloodhound`:
-  1. Embedded blood-web UI (`GET /`, `GET /app.js`)
-  2. OTLP/HTTP JSON trace ingest (`POST /v1/traces`) + Golden Signals (`/api/overview`) + Span Waterfall (`/api/traces/<tid>`)
-  3. OTLP/HTTP JSON metrics (`POST /v1/metrics`) + Prometheus `/metrics` scraping
-  4. NDJSON & OTLP logs (`POST /v1/logs`) + trace correlation (`/api/logs?trace_id=...`)
-  5. Synthetic monitor UP -> DOWN -> webhook FIRING -> RECOVERED -> webhook RESOLVED
-  6. HTTP/2 (`h2c`) prior-knowledge `/health` & Prometheus self-`/metrics`
-  7. Ingest token authentication enforcement (`401` without token, `200` with Bearer token)
+"""11-part live E2E observability probe for bloodhound v0.1.1.
+
+Verifies:
+  1. /health readiness & AWS-LC / HTTP/2 metadata
+  2. Embedded blood-web dashboard HTML & JS (/ and /app.js)
+  3. OTLP/HTTP JSON trace ingest (/v1/traces), Bearer auth, Golden Signals, span waterfall
+     & exact HDR latency percentiles (P50/P95/P99) per service & per endpoint (/api/endpoints)
+  4. Structured log ingest (/v1/logs) & trace_id correlation (/api/logs?trace_id=...)
+  5. Prometheus 0.0.4 scraping ([[scrape]]) + self-/metrics HDR exposition
+  6. Synthetic monitor UP -> DOWN -> UP webhook alert lifecycle (firing -> resolved)
+  7. HTTP/2 h2c prior-knowledge multiplexing
+  8. b4 (4+2 RS) cold snapshot upload (POST /api/snapshot) with AWS-LC SigV4 auth,
+     valid SQLite 3 magic header, X-Bloodhound-Blake3 digest & latest.json manifest
+  9. HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitoring with --ca-cert
+ 10. 2-node Ed25519 Peer mTLS 1.3 federation (unauthenticated client rejected,
+     Node A GET /api/federation rolls up Node B over MTLS1/AUTH1/OK mutual Ed25519 auth)
+ 11. Public --readonly-ui fail-closed mode (UI badge, 200 reads, 403/401 unauthenticated writes,
+     200 authenticated Bearer writes)
 """
 
 import http.client
@@ -16,213 +26,386 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "target", "bloodhound")
 
-
-def free_port():
+def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-def http_req(port, method, path, body=None, headers=None):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-    hdrs = headers or {}
-    if body is not None and "Content-Type" not in hdrs:
+def http_req(port: int, method: str, path: str, body: str = "", headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    hdrs = dict(headers or {})
+    if body and "Content-Type" not in hdrs:
         hdrs["Content-Type"] = "application/json"
-    c.request(method, path, body=body, headers=hdrs)
-    r = c.getresponse()
-    data = r.read().decode("utf-8", errors="replace")
-    c.close()
-    return r.status, data
+    conn.request(method, path, body=body.encode("utf-8") if isinstance(body, str) else body, headers=hdrs)
+    resp = conn.getresponse()
+    raw = resp.read().decode("utf-8", errors="replace")
+    conn.close()
+    return resp.status, raw
+
+
+def wait_ready(port: int, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            st, body = http_req(port, "GET", "/health")
+            if st == 200 and '"ok":true' in body:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.15)
+    return False
+
+
+def stop_proc(proc):
+    if proc is None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def gen_ed25519_pki(cert_dir: str):
+    """Generates a self-signed Ed25519 CA and two Ed25519 leaf certs (SAN=DNS:localhost)."""
+    ca_key = os.path.join(cert_dir, "ca.key")
+    ca_crt = os.path.join(cert_dir, "ca.pem")
+    ext_cfg = os.path.join(cert_dir, "ext.cnf")
+    with open(ext_cfg, "w") as f:
+        f.write(
+            "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\n"
+            "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth,clientAuth\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        )
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", ca_key], check=True, capture_output=True)
+    subprocess.run(
+        ["openssl", "req", "-x509", "-new", "-key", ca_key, "-days", "2", "-subj", "/CN=bloodhound-test-ca",
+         "-extensions", "v3_ca", "-config", ext_cfg, "-out", ca_crt],
+        check=True, capture_output=True,
+    )
+
+    def make_leaf(name: str):
+        lkey = os.path.join(cert_dir, f"{name}.key")
+        lcsr = os.path.join(cert_dir, f"{name}.csr")
+        lcrt = os.path.join(cert_dir, f"{name}.pem")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", lkey], check=True, capture_output=True)
+        subprocess.run(["openssl", "req", "-new", "-key", lkey, "-subj", f"/CN={name}", "-out", lcsr], check=True, capture_output=True)
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", lcsr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial",
+             "-days", "2", "-extfile", ext_cfg, "-extensions", "v3_leaf", "-out", lcrt],
+            check=True, capture_output=True,
+        )
+        return lcrt, lkey
+
+    srv_crt, srv_key = make_leaf("localhost")
+    peer_crt, peer_key = make_leaf("peer-b")
+    return ca_crt, srv_crt, srv_key, peer_crt, peer_key
 
 
 def main():
-    bh_port = free_port()
-    target_port = free_port()
-    webhook_port = free_port()
+    bin_path = sys.argv[1] if len(sys.argv) > 1 else "./target/bloodhound"
+    assert os.path.exists(bin_path), f"binary not found: {bin_path}"
+
     tmp = tempfile.mkdtemp(prefix="bloodhound_probe_")
-
-    target_state = {"healthy": True}
-    webhooks = []
-
-    class TargetHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/metrics":
-                body = b"# TYPE demo_requests_total counter\ndemo_requests_total{route=\"/api\"} 123\n"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path == "/health":
-                if target_state["healthy"]:
-                    body = b'{"ok":true}'
-                    self.send_response(200)
-                else:
-                    body = b'{"ok":false}'
-                    self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, *args):
-            pass
-
-    class WebhookHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            ln = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(ln).decode("utf-8", errors="replace")
-            webhooks.append(json.loads(raw))
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"ok")
-
-        def log_message(self, *args):
-            pass
-
-    t_srv = http.server.ThreadingHTTPServer(("127.0.0.1", target_port), TargetHandler)
-    w_srv = http.server.ThreadingHTTPServer(("127.0.0.1", webhook_port), WebhookHandler)
-    threading.Thread(target=t_srv.serve_forever, daemon=True).start()
-    threading.Thread(target=w_srv.serve_forever, daemon=True).start()
-
-    cfg_path = os.path.join(tmp, "bloodhound.toml")
-    with open(cfg_path, "w") as f:
-        f.write(
-            f"""[server]
-listen = "127.0.0.1:{bh_port}"
-data_dir = "{tmp}/data"
-ingest_token = "bh-secret"
-retention_hours = 24
-max_rows_per_table = 10000
-webhook_url = "http://127.0.0.1:{webhook_port}/hook"
-
-[[scrape]]
-name = "demo-svc"
-url = "http://127.0.0.1:{target_port}/metrics"
-interval_sec = 1
-
-[[monitors]]
-name = "demo-health"
-url = "http://127.0.0.1:{target_port}/health"
-interval_sec = 1
-expect_status = 200
-expect_substring = "\\"ok\\":true"
-for_checks = 1
-"""
-        )
-
-    proc = subprocess.Popen(
-        [BIN, "server", "--config", cfg_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-
+    procs = []
+    servers = []
     try:
-        # Wait for ready
-        ready = False
-        for _ in range(80):
+        ca_crt, srv_crt, srv_key, peer_crt, peer_key = gen_ed25519_pki(tmp)
+
+        # 1. Mock HTTP target (/metrics + /health toggleable)
+        target_state = {"healthy": True}
+        target_port = free_port()
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/metrics":
+                    body = "# TYPE demo_requests_total counter\ndemo_requests_total{tier=\"edge\"} 123\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body.encode("utf-8"))
+                elif self.path == "/health":
+                    if target_state["healthy"]:
+                        body = '{"ok":true}'
+                        self.send_response(200)
+                    else:
+                        body = '{"ok":false}'
+                        self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body.encode("utf-8"))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        t_srv = http.server.ThreadingHTTPServer(("127.0.0.1", target_port), TargetHandler)
+        threading.Thread(target=t_srv.serve_forever, daemon=True).start()
+        servers.append(t_srv)
+
+        # 2. Mock HTTPS (TLS 1.3) target for Probe 9
+        https_port = free_port()
+
+        class HttpsTargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/metrics":
+                    body = "# TYPE tls_scraped_gauge gauge\ntls_scraped_gauge{proto=\"tls13\"} 77\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body.encode("utf-8"))
+                elif self.path == "/health":
+                    body = '{"ok":true,"tls":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body.encode("utf-8"))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=srv_crt, keyfile=srv_key)
+        https_srv = http.server.ThreadingHTTPServer(("127.0.0.1", https_port), HttpsTargetHandler)
+        https_srv.socket = ssl_ctx.wrap_socket(https_srv.socket, server_side=True)
+        threading.Thread(target=https_srv.serve_forever, daemon=True).start()
+        servers.append(https_srv)
+
+        # 3. Mock webhook receiver
+        webhooks = []
+        wh_port = free_port()
+
+        class WebhookHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n).decode("utf-8", errors="replace")
+                try:
+                    webhooks.append(json.loads(raw))
+                except Exception:
+                    webhooks.append({"raw": raw})
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        w_srv = http.server.ThreadingHTTPServer(("127.0.0.1", wh_port), WebhookHandler)
+        threading.Thread(target=w_srv.serve_forever, daemon=True).start()
+        servers.append(w_srv)
+
+        # 4. Mock b4 S3/R2 SigV4 receiver for Probe 8
+        b4_objects = {}
+        b4_headers = {}
+        b4_port = free_port()
+
+        class B4Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_PUT(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n)
+                b4_objects[self.path] = raw
+                b4_headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        b4_srv = http.server.ThreadingHTTPServer(("127.0.0.1", b4_port), B4Handler)
+        threading.Thread(target=b4_srv.serve_forever, daemon=True).start()
+        servers.append(b4_srv)
+
+        # 5. Start Peer Node B (Ed25519 Peer mTLS 1.3 enforced) for Probe 10
+        peer_b_port = free_port()
+        peer_b_data = os.path.join(tmp, "peer_b_data")
+        peer_b_proc = subprocess.Popen(
+            [
+                bin_path, "server",
+                "--listen", f"127.0.0.1:{peer_b_port}",
+                "--data", peer_b_data,
+                "--tls-cert", peer_crt,
+                "--tls-key", peer_key,
+                "--peer-ca", ca_crt,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        procs.append(peer_b_proc)
+        # Wait briefly for Peer B socket to accept TCP connections
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
             try:
-                st, body = http_req(bh_port, "GET", "/health")
-                if st == 200 and '"ok":true' in body:
-                    ready = True
+                with socket.create_connection(("127.0.0.1", peer_b_port), timeout=0.5):
                     break
             except Exception:
-                time.sleep(0.05)
-        assert ready, "bloodhound failed to start"
-        print("[PASS] 1/7 bloodhound /health ready")
+                time.sleep(0.1)
 
-        # 2. Embedded blood-web UI
-        st, html = http_req(bh_port, "GET", "/")
-        assert st == 200 and "bloodhound" in html and "/app.js" in html
+        # 6. Start primary bloodhound (Node A) with HTTP/HTTPS scrape, monitors, b4, and Peer B federation
+        bh_port = free_port()
+        cfg_path = os.path.join(tmp, "bloodhound.toml")
+        data_dir = os.path.join(tmp, "data")
+        with open(cfg_path, "w") as f:
+            f.write(
+                f'[server]\n'
+                f'listen = "127.0.0.1:{bh_port}"\n'
+                f'data_dir = "{data_dir}"\n'
+                f'ingest_token = "bh-secret"\n'
+                f'ca_cert = "{ca_crt}"\n'
+                f'webhook_url = "http://127.0.0.1:{wh_port}/hook"\n\n'
+                f'[b4]\n'
+                f'endpoint = "http://127.0.0.1:{b4_port}"\n'
+                f'bucket = "bh-cold-archive"\n'
+                f'access_key = "b4ak"\n'
+                f'secret_key = "b4sk"\n\n'
+                f'[federation]\n'
+                f'peer_ca = "{ca_crt}"\n'
+                f'peer_cert = "{srv_crt}"\n'
+                f'peer_key = "{srv_key}"\n'
+                f'peer_sni = "localhost"\n'
+                f'peers = ["127.0.0.1:{peer_b_port}"]\n\n'
+                f'[[scrape]]\n'
+                f'name = "demo-edge"\n'
+                f'url = "http://127.0.0.1:{target_port}/metrics"\n'
+                f'interval_sec = 1\n\n'
+                f'[[scrape]]\n'
+                f'name = "tls-edge"\n'
+                f'url = "https://127.0.0.1:{https_port}/metrics"\n'
+                f'interval_sec = 1\n\n'
+                f'[[monitors]]\n'
+                f'name = "edge-health"\n'
+                f'url = "http://127.0.0.1:{target_port}/health"\n'
+                f'interval_sec = 1\n'
+                f'expect_status = 200\n'
+                f'expect_substring = "\\"ok\\":true"\n'
+                f'for_checks = 1\n\n'
+                f'[[monitors]]\n'
+                f'name = "tls-health"\n'
+                f'url = "https://127.0.0.1:{https_port}/health"\n'
+                f'interval_sec = 1\n'
+                f'expect_status = 200\n'
+                f'expect_substring = "\\"tls\\":true"\n'
+                f'for_checks = 1\n'
+            )
+
+        proc = subprocess.Popen(
+            [bin_path, "server", "--config", cfg_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        procs.append(proc)
+        assert wait_ready(bh_port), "bloodhound failed to start"
+        print("[PASS] 1/11 bloodhound /health ready")
+
+        # Probe 2: Embedded blood-web dashboard HTML & JS
+        st_html, html = http_req(bh_port, "GET", "/")
         st_js, js = http_req(bh_port, "GET", "/app.js")
-        assert st_js == 200 and "loadTrace" in js
-        print("[PASS] 2/7 embedded blood-web dashboard HTML & JS served")
+        assert st_html == 200 and "bloodhound" in html and "HDR Latency Percentiles" in html and "Federation" in html
+        assert st_js == 200 and "/api/endpoints" in js and "/api/federation" in js
+        print("[PASS] 2/11 embedded blood-web dashboard HTML & JS (HDR + Federation tabs) served")
 
-        # 3. Auth enforcement + OTLP traces + waterfall
-        tid = "0af7651916cd43dd8448eb211c80319c"
-        otlp_trace = json.dumps(
-            {
-                "resourceSpans": [
-                    {
-                        "resource": {
-                            "attributes": [
-                                {"key": "service.name", "value": {"stringValue": "bloodmist-edge"}}
-                            ]
-                        },
-                        "scopeSpans": [
-                            {
-                                "spans": [
-                                    {
-                                        "traceId": tid,
-                                        "spanId": "1111111111111111",
-                                        "parentSpanId": "",
-                                        "name": "GET /api/counter",
-                                        "kind": 2,
-                                        "startTimeUnixNano": str(int(time.time() * 1e9) - 2_000_000),
-                                        "endTimeUnixNano": str(int(time.time() * 1e9)),
-                                        "status": {"code": 1},
-                                        "attributes": [
-                                            {"key": "bloodmist.layer", "value": {"stringValue": "bloodbal"}}
-                                        ],
-                                    },
-                                    {
-                                        "traceId": tid,
-                                        "spanId": "2222222222222222",
-                                        "parentSpanId": "1111111111111111",
-                                        "name": "petard.run api_counter",
-                                        "kind": 1,
-                                        "startTimeUnixNano": str(int(time.time() * 1e9) - 1_500_000),
-                                        "endTimeUnixNano": str(int(time.time() * 1e9) - 300_000),
-                                        "status": {"code": 1},
-                                        "attributes": [],
-                                    },
-                                ]
-                            }
-                        ],
-                    }
-                ]
-            }
-        )
-        st_unauth, _ = http_req(bh_port, "POST", "/v1/traces", otlp_trace)
-        assert st_unauth == 401, f"expected 401 without token, got {st_unauth}"
-        st_ok, resp_tr = http_req(
-            bh_port, "POST", "/v1/traces", otlp_trace, {"Authorization": "Bearer bh-secret"}
-        )
-        assert st_ok == 200 and '"accepted_spans":2' in resp_tr, resp_tr
+        # Probe 3: OTLP trace ingest, Bearer auth, Golden Signals, waterfall & HDR P50/P95/P99
+        now_ns = int(time.time() * 1_000_000_000)
+        tid = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        spans_list = []
+        # 20 spans for bloodbal GET /api/counter with known latencies 100..2000 us + 1 child span in petard
+        for k in range(1, 21):
+            dur_ns = k * 100_000  # 100 us .. 2000 us
+            spans_list.append({
+                "traceId": tid if k == 1 else f"{k:032x}",
+                "spanId": f"{k:016x}",
+                "name": "GET /api/counter",
+                "kind": 2,
+                "startTimeUnixNano": str(now_ns),
+                "endTimeUnixNano": str(now_ns + dur_ns),
+                "status": {"code": 2 if k == 20 else 1},
+            })
+        otlp_payload = json.dumps({
+            "resourceSpans": [
+                {
+                    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "bloodbal"}}]},
+                    "scopeSpans": [{"spans": spans_list}],
+                },
+                {
+                    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "petard"}}]},
+                    "scopeSpans": [{
+                        "spans": [{
+                            "traceId": tid,
+                            "spanId": "2222222222222222",
+                            "parentSpanId": f"{1:016x}",
+                            "name": "vm.exec api_counter",
+                            "kind": 1,
+                            "startTimeUnixNano": str(now_ns + 10_000),
+                            "endTimeUnixNano": str(now_ns + 60_000),
+                            "status": {"code": 1},
+                        }]
+                    }],
+                },
+            ]
+        })
+        st_unauth, _ = http_req(bh_port, "POST", "/v1/traces", otlp_payload)
+        assert st_unauth == 401, f"expected 401 without Bearer token, got {st_unauth}"
+        st_ok, ok_body = http_req(bh_port, "POST", "/v1/traces", otlp_payload, {"Authorization": "Bearer bh-secret"})
+        assert st_ok == 200 and '"accepted_spans":21' in ok_body, (st_ok, ok_body)
 
         st_wf, wf_body = http_req(bh_port, "GET", f"/api/traces/{tid}")
         wf = json.loads(wf_body)
         assert st_wf == 200 and len(wf["spans"]) == 2
         st_ov, ov_body = http_req(bh_port, "GET", "/api/overview")
         ov = json.loads(ov_body)
-        assert st_ov == 200 and ov["totals"]["spans_ingested"] == 2
-        print("[PASS] 3/7 OTLP trace ingest, Bearer auth, Golden Signals & span waterfall verified")
+        assert st_ov == 200 and ov["totals"]["spans_ingested"] == 21
+        bb_svc = [s for s in ov["services"] if s["service"] == "bloodbal"][0]
+        assert 950 <= bb_svc["p50_us"] <= 1050, f"bad P50: {bb_svc}"
+        assert 1850 <= bb_svc["p95_us"] <= 1950, f"bad P95: {bb_svc}"
+        assert 1950 <= bb_svc["p99_us"] <= 2000, f"bad P99: {bb_svc}"
 
-        # 4. Logs + trace correlation
+        st_ep, ep_body = http_req(bh_port, "GET", "/api/endpoints?service=bloodbal")
+        ep = json.loads(ep_body)
+        assert st_ep == 200 and len(ep["endpoints"]) == 1
+        assert ep["endpoints"][0]["endpoint"] == "GET /api/counter"
+        assert 1950 <= ep["endpoints"][0]["p99_us"] <= 2000
+        print("[PASS] 3/11 OTLP trace ingest, Bearer auth, waterfall & HDR P50/P95/P99 (/api/overview + /api/endpoints) verified")
+
+        # Probe 4: Logs + trace correlation
         ndjson = json.dumps({"service": "petard", "level": "INFO", "msg": "vm restored in 9us", "trace_id": tid}) + "\n"
         st_log, _ = http_req(bh_port, "POST", "/v1/logs", ndjson, {"Authorization": "Bearer bh-secret"})
         assert st_log == 200
         st_lq, lq_body = http_req(bh_port, "GET", f"/api/logs?trace_id={tid}")
         lq = json.loads(lq_body)
         assert st_lq == 200 and len(lq["logs"]) == 1 and lq["logs"][0]["trace_id"] == tid
-        print("[PASS] 4/7 Log ingest & trace_id correlation verified")
+        print("[PASS] 4/11 Log ingest & trace_id correlation verified")
 
-        # 5. Prometheus scrape verification
+        # Probe 5: HTTP Prometheus scraping + self-/metrics HDR quantile exposition
         scraped = False
         for _ in range(30):
             st_m, mb = http_req(bh_port, "GET", "/api/metrics?name=demo_requests_total")
@@ -232,10 +415,11 @@ for_checks = 1
             time.sleep(0.2)
         assert scraped, "Prometheus scraper did not ingest demo_requests_total"
         st_pm, pm = http_req(bh_port, "GET", "/metrics")
-        assert st_pm == 200 and "bloodhound_spans_ingested_total 2" in pm
-        print("[PASS] 5/7 Prometheus scraping & self-/metrics exposition verified")
+        assert st_pm == 200 and "bloodhound_spans_ingested_total 21" in pm
+        assert 'bloodhound_service_latency_us{service="bloodbal",quantile="0.99"}' in pm, pm
+        print("[PASS] 5/11 Prometheus scraping & self-/metrics HDR exposition verified")
 
-        # 6. Synthetic monitor UP -> DOWN (webhook FIRING) -> RECOVERED (webhook RESOLVED)
+        # Probe 6: Synthetic monitor UP -> DOWN (webhook FIRING) -> RECOVERED (webhook RESOLVED)
         target_state["healthy"] = False
         for _ in range(30):
             if any(w.get("state") == "firing" for w in webhooks):
@@ -249,29 +433,106 @@ for_checks = 1
                 break
             time.sleep(0.25)
         assert any(w.get("state") == "resolved" for w in webhooks), f"missing resolved webhook: {webhooks}"
-        print("[PASS] 6/7 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
+        print("[PASS] 6/11 Synthetic monitor alert lifecycle (firing -> resolved webhook) verified")
 
-        # 7. HTTP/2 h2c check via curl (if curl supports --http2-prior-knowledge)
+        # Probe 7: HTTP/2 h2c check
         h2 = subprocess.run(
             ["curl", "-sS", "-i", "--http2-prior-knowledge", f"http://127.0.0.1:{bh_port}/health"],
-            capture_output=True,
-            text=True,
-            timeout=5,
+            capture_output=True, text=True, timeout=5,
         )
         assert h2.returncode == 0 and "HTTP/2 200" in h2.stdout and '"http2":true' in h2.stdout, h2.stdout
-        print("[PASS] 7/7 HTTP/2 h2c prior-knowledge verified")
-        print("Summary: 7/7 Bloodhound E2E observability probes passed!")
+        print("[PASS] 7/11 HTTP/2 h2c prior-knowledge verified")
+
+        # Probe 8: b4 (4+2 RS) cold snapshot upload via AWS-LC SigV4 + BLAKE3 + valid SQLite 3 header
+        st_sn_unauth, _ = http_req(bh_port, "POST", "/api/snapshot")
+        assert st_sn_unauth == 401
+        st_sn, sn_body = http_req(bh_port, "POST", "/api/snapshot", "", {"Authorization": "Bearer bh-secret"})
+        sn = json.loads(sn_body)
+        assert st_sn == 200 and sn.get("ok") is True and sn.get("bytes", 0) >= 4096, (st_sn, sn_body)
+        snap_path = f"/bh-cold-archive/{sn['key']}"
+        assert snap_path in b4_objects, f"missing snapshot object: {list(b4_objects.keys())}"
+        assert b4_objects[snap_path].startswith(b"SQLite format 3\x00"), "uploaded snapshot is not a valid SQLite 3 file!"
+        hdrs = b4_headers[snap_path]
+        assert hdrs.get("authorization", "").startswith("AWS4-HMAC-SHA256 Credential=b4ak/"), hdrs
+        assert hdrs.get("x-bloodhound-blake3") == sn["blake3"], hdrs
+        assert "/bh-cold-archive/latest.json" in b4_objects
+        man = json.loads(b4_objects["/bh-cold-archive/latest.json"].decode("utf-8"))
+        assert man["key"] == sn["key"] and man["spans"] == 21
+        print("[PASS] 8/11 b4 AWS-LC SigV4 cold snapshot upload (SQLite 3 magic + BLAKE3 + manifest) verified")
+
+        # Probe 9: Real HTTPS (AWS-LC TLS 1.3) scraping & synthetic monitor verified
+        tls_scraped = False
+        for _ in range(30):
+            st_tm, tmb = http_req(bh_port, "GET", "/api/metrics?name=tls_scraped_gauge")
+            if st_tm == 200 and "tls_scraped_gauge" in tmb and "77" in tmb:
+                tls_scraped = True
+                break
+            time.sleep(0.2)
+        assert tls_scraped, "HTTPS TLS 1.3 Prometheus scraper did not ingest tls_scraped_gauge"
+        st_mon, mon_body = http_req(bh_port, "GET", "/api/monitors")
+        mons = json.loads(mon_body)["monitors"]
+        tls_mon = [m for m in mons if m["name"] == "tls-health"][0]
+        assert tls_mon["state"] == "ok" and tls_mon["last_status"] == 200, tls_mon
+        print("[PASS] 9/11 HTTPS (AWS-LC TLS 1.3) Prometheus scraping & synthetic monitor verified")
+
+        # Probe 10: 2-node Ed25519 Peer mTLS 1.3 Federation (unauthenticated rejected, Peer A -> Peer B succeeds)
+        # First confirm a raw HTTPS client without MTLS1/AUTH1 proof cannot reach Peer B's /health
+        raw_ctx = ssl.create_default_context(cafile=ca_crt)
+        with socket.create_connection(("127.0.0.1", peer_b_port), timeout=3.0) as raw_s:
+            with raw_ctx.wrap_socket(raw_s, server_hostname="localhost") as tls_s:
+                chal = tls_s.recv(256).decode("utf-8", errors="replace")
+                assert chal.startswith("MTLS1 "), f"expected MTLS1 challenge from Peer B, got: {chal!r}"
+                tls_s.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                resp_bad = tls_s.recv(256)
+                assert b"200 OK" not in resp_bad, f"unauthenticated TLS client bypassed Peer mTLS: {resp_bad!r}"
+
+        # Now query Node A's GET /api/federation -> authenticates to Node B via Ed25519 MTLS1/AUTH1/OK!
+        st_fed, fed_body = http_req(bh_port, "GET", "/api/federation")
+        fed = json.loads(fed_body)
+        assert st_fed == 200 and fed["mtls"] is True and len(fed["peers"]) == 1, fed
+        assert fed["peers"][0]["ok"] is True and fed["peers"][0]["status"] == 200 and "overview" in fed["peers"][0], fed
+        print("[PASS] 10/11 2-node Ed25519 Peer mTLS 1.3 federation (challenge enforced + fleet rollup) verified")
+
+        # Probe 11: Public --readonly-ui fail-closed mode (no token -> 403; with token -> 401/200)
+        ro1_port = free_port()
+        ro1_proc = subprocess.Popen(
+            [bin_path, "server", "--listen", f"127.0.0.1:{ro1_port}", "--data", os.path.join(tmp, "ro1"), "--readonly-ui"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        procs.append(ro1_proc)
+        assert wait_ready(ro1_port), "readonly-ui (no token) failed to start"
+        st_rh, rh_html = http_req(ro1_port, "GET", "/")
+        assert st_rh == 200 and "READ-ONLY UI" in rh_html
+        st_rhealth, rhealth = http_req(ro1_port, "GET", "/health")
+        assert st_rhealth == 200 and '"readonly_ui":true' in rhealth
+        st_w403, _ = http_req(ro1_port, "POST", "/v1/traces", otlp_payload)
+        assert st_w403 == 403, f"expected 403 fail-closed when --readonly-ui has no ingest_token, got {st_w403}"
+
+        ro2_port = free_port()
+        ro2_proc = subprocess.Popen(
+            [bin_path, "server", "--listen", f"127.0.0.1:{ro2_port}", "--data", os.path.join(tmp, "ro2"),
+             "--readonly-ui", "--ingest-token", "ro-tok"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        procs.append(ro2_proc)
+        assert wait_ready(ro2_port), "readonly-ui (with token) failed to start"
+        st_w401, _ = http_req(ro2_port, "POST", "/v1/traces", otlp_payload)
+        assert st_w401 == 401
+        st_w200, _ = http_req(ro2_port, "POST", "/v1/traces", otlp_payload, {"Authorization": "Bearer ro-tok"})
+        assert st_w200 == 200
+        st_pub_ep, _ = http_req(ro2_port, "GET", "/api/endpoints")
+        assert st_pub_ep == 200
+        print("[PASS] 11/11 Public --readonly-ui fail-closed mode (403/401 write gating + public reads) verified")
+
+        print("Summary: 11/11 Bloodhound v0.1.1 E2E observability probes passed!")
     finally:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=3.0)
-        except Exception:
-            proc.kill()
-        t_srv.shutdown()
-        w_srv.shutdown()
+        for p in procs:
+            stop_proc(p)
+        for s in servers:
+            try:
+                s.shutdown()
+            except Exception:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 

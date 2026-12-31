@@ -1,0 +1,171 @@
+/// `b4` (`4+2` RS) cold snapshot archive shipping via AWS-LC SigV4 (`crypto.awslc`) + BLAKE3-128.
+namespace bhserver
+
+priv fn to_hex_lower(bytes: [u8]) -> str {
+    let hex = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0fu8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+priv fn format_amz_date_wall() -> (str, str) needs { std.sys.Clock } {
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let days = secs / 86400i64
+    let rem = secs % 86400i64
+    let hh = rem / 3600i64
+    let mm = (rem % 3600i64) / 60i64
+    let ss = rem % 60i64
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mo = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yf = if mo <= 2i64 { y + 1i64 } else { y }
+    let ds = "${pad4(yf)}${pad2(mo)}${pad2(d)}"
+    ("${ds}T${pad2(hh)}${pad2(mm)}${pad2(ss)}Z", ds)
+}
+
+priv fn hmac_sha256_awslc(key: [u8], msg: [u8]) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    let res: Result<[u8; 32], crypto.Error> = try {
+        .Ok(crypto.hmac.sha256(key, msg)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(mac) => .Some(mac)
+        .Err(_) => .None
+    }
+}
+
+priv struct SigV4Req {
+    host_hdr: str
+    method: str
+    path: str
+    access_key: str
+    secret_key: str
+}
+
+priv fn b4_sigv4_headers(
+    req: SigV4Req,
+    body: [u8],
+) -> Option<str> needs { std.sys.Clock, crypto.Crypto } {
+    let (amz_date, date_stamp) = format_amz_date_wall()
+    let payload_hash = to_hex_lower(std.crypto.sha256(body))
+    let canon_hdrs = "host:${req.host_hdr}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
+    let signed_hdrs = "host;x-amz-content-sha256;x-amz-date"
+    let canon_req = "${req.method}\n${req.path}\n\n${canon_hdrs}\n${signed_hdrs}\n${payload_hash}"
+    let canon_hash = to_hex_lower(std.crypto.sha256(std.bytes.of_str(canon_req)))
+    let scope = "${date_stamp}/us-east-1/s3/aws4_request"
+    let sts = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
+    let .Some(k_date) = hmac_sha256_awslc(std.bytes.of_str("AWS4${req.secret_key}"), std.bytes.of_str(date_stamp)) else { return .None }
+    let .Some(k_reg) = hmac_sha256_awslc(k_date, std.bytes.of_str("us-east-1")) else { return .None }
+    let .Some(k_svc) = hmac_sha256_awslc(k_reg, std.bytes.of_str("s3")) else { return .None }
+    let .Some(k_sign) = hmac_sha256_awslc(k_svc, std.bytes.of_str("aws4_request")) else { return .None }
+    let .Some(sig_bytes) = hmac_sha256_awslc(k_sign, std.bytes.of_str(sts)) else { return .None }
+    let sig = to_hex_lower(sig_bytes)
+    .Some("x-amz-date: ${amz_date}\r\nx-amz-content-sha256: ${payload_hash}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=${req.access_key}/${scope}, SignedHeaders=${signed_hdrs}, Signature=${sig}\r\n")
+}
+
+priv fn normalize_b4_base(endpoint: str) -> str {
+    let s = endpoint.trim()
+    let b = std.bytes.of_str(s)
+    let trimmed = if !b.is_empty() && b[b.len() - 1u64] == 47u8 {
+        std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+    } else {
+        s.clone()
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed
+    } else {
+        "http://${trimmed}"
+    }
+}
+
+pub struct SnapshotUploadResult {
+    pub ok: bool
+    pub key: str
+    pub blake3_hex: str
+    pub bytes: u64
+    pub error: str
+}
+
+/// Checkpoints the SQLite WAL, computes a BLAKE3-128 integrity digest, and uploads
+/// `<bucket>/bloodhound-<ts_ms>.sqlite` + `<bucket>/latest.json` to `b4` using AWS-LC SigV4.
+pub fn upload_b4_snapshot(
+    cfg: bhconfig.Config,
+    mut store: bhstore.Store,
+    now_ms: i64,
+) -> SnapshotUploadResult needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    if cfg.b4_endpoint.is_empty() || cfg.b4_bucket.is_empty() {
+        return SnapshotUploadResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, error: "b4 endpoint/bucket not configured" }
+    }
+    let base = normalize_b4_base(cfg.b4_endpoint)
+    let .Some(parsed) = parse_url(base) else {
+        return SnapshotUploadResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, error: "invalid b4 endpoint URL" }
+    }
+    let host_hdr = "${parsed.host}:${parsed.port}"
+    let ca_file = if !cfg.ca_cert.is_empty() { cfg.ca_cert } else { cfg.peer_ca }
+
+    store.checkpoint_for_snapshot()
+    let data = try { std.sys.Fs.read(store.db_path)? } catch {
+        std.sys.IoError { .. } => {
+            return SnapshotUploadResult { ok: false, key: "", blake3_hex: "", bytes: 0u64, error: "failed to read sqlite file" }
+        }
+    }
+    let digest = std.hash.blake3(data.view_of())
+    let b3_hex = to_hex_lower(digest[0u64..16u64])
+    let ak = if cfg.b4_access_key.is_empty() { "bloodhound" } else { cfg.b4_access_key }
+    let sk = if cfg.b4_secret_key.is_empty() { "bloodhound" } else { cfg.b4_secret_key }
+
+    // 1. Ensure bucket exists (200 or 409 already exists are both fine).
+    let empty: [u8; 0] = []
+    let bkt_path = "/${cfg.b4_bucket}"
+    let bkt_req = SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: bkt_path.clone(), access_key: ak.clone(), secret_key: sk.clone() }
+    if b4_sigv4_headers(bkt_req, empty) is .Some(bhdr) {
+        let _ = http_exchange_raw("PUT", "${base}${bkt_path}", bhdr, empty, ca_file, cfg.peer_sni)
+    }
+
+    // 2. Upload the BLAKE3-verified SQLite 3 snapshot blob.
+    let key = "bloodhound-${now_ms}.sqlite"
+    let obj_path = "/${cfg.b4_bucket}/${key}"
+    let obj_req = SigV4Req { host_hdr: host_hdr.clone(), method: "PUT", path: obj_path.clone(), access_key: ak.clone(), secret_key: sk.clone() }
+    let .Some(ohdr) = b4_sigv4_headers(obj_req, data.view_of()) else {
+        return SnapshotUploadResult { ok: false, key, blake3_hex: b3_hex, bytes: data.len(), error: "sigv4 signing failed" }
+    }
+    let extra = "${ohdr}Content-Type: application/vnd.sqlite3\r\nX-Bloodhound-Blake3: ${b3_hex}\r\n"
+    let put_resp = http_exchange_raw("PUT", "${base}${obj_path}", extra, data.view_of(), ca_file, cfg.peer_sni)
+    if !put_resp.ok {
+        return SnapshotUploadResult { ok: false, key, blake3_hex: b3_hex, bytes: data.len(), error: "b4 PUT failed (status=${put_resp.status}): ${put_resp.error}" }
+    }
+
+    // 3. Update `<bucket>/latest.json` manifest for cold restore & discovery.
+    let st = store.stats()
+    let manifest = "{\"version\":\"${otlp.BLOODHOUND_VERSION}\",\"ts_ms\":${now_ms},\"key\":\"${key}\",\"blake3\":\"${b3_hex}\",\"bytes\":${data.len()},\"spans\":${st.spans_ingested},\"metrics\":${st.metrics_ingested},\"logs\":${st.logs_ingested}}"
+    let mb = std.bytes.of_str(manifest)
+    let man_path = "/${cfg.b4_bucket}/latest.json"
+    let man_req = SigV4Req { host_hdr, method: "PUT", path: man_path.clone(), access_key: ak.clone(), secret_key: sk.clone() }
+    if b4_sigv4_headers(man_req, mb) is .Some(mhdr) {
+        let mextra = "${mhdr}Content-Type: application/json\r\n"
+        let _ = http_exchange_raw("PUT", "${base}${man_path}", mextra, mb, ca_file, cfg.peer_sni)
+    }
+
+    store.record_snapshot(now_ms, key, b3_hex)
+    SnapshotUploadResult { ok: true, key, blake3_hex: b3_hex, bytes: data.len(), error: "" }
+}
