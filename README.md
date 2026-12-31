@@ -14,7 +14,7 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 - **`b4` (`4+2` RS) Cold Snapshot Archiving & Restore CLI:** Checkpoints the `bsqlite` WAL, hashes the snapshot with BLAKE3-128, and uploads `<bucket>/bloodhound-<ts>.sqlite` + `latest.json` via AWS-LC `AWS4-HMAC-SHA256` SigV4 (`--snapshot-interval-sec` or `POST /api/snapshot`). Restore any snapshot fail-closed with `bloodhound restore --b4 ...` (verifies SQLite 3 magic + BLAKE3-128).
 - **Ed25519 Peer mTLS 1.3 Federation:** Mutually-authenticated `MTLS1`/`AUTH1`/`OK` TLS 1.3 server enforcement (`--peer-ca`) and multi-collector fleet rollup (`GET /api/federation`, `--federation-peers`), wire-compatible with `bloodrow`, `bloodpact`, and `b4`.
 - **Fail-Closed Public Read-Only Mode (`--readonly-ui`) & `--base-path`:** Expose a public live observability console behind `bloodbal`/`bloodmist` (e.g. `--readonly-ui --base-path /observability`) with `READ-ONLY UI` badge, 30s idle/slowloris eviction, `/api/federation` auth redaction, `X-Content-Type-Options: nosniff` + `X-Frame-Options: DENY`, and strict `403`/`401` write gating on `POST /v1/*` and `POST /api/snapshot`.
-- **Embedded `blood-web` Dashboard & `--top` TUI:** Services + pure-SVG HDR latency bars + Endpoints table, indented parent→child **Distributed Trace Waterfall** with clickable span attributes inspector, Metrics, Logs with live `EventSource` SSE streaming toggle, Monitors & Alerts, `bloodhound query`, and live `bloodhound --top`.
+- **Embedded `blood-web` Dashboard & `--top` TUI:** Time-range picker (`15m / 1h / 6h / 24h`), interactive pure-SVG time-series charts (Span Throughput & Errors, HDR Latency P50/P95/P99 over time, and Prometheus Metric min/avg/max via `/api/timeseries`), indented parent→child **Distributed Trace Waterfall** with clickable span attributes inspector, Metrics, Logs with live `EventSource` SSE streaming toggle, Monitors & Alerts, `bloodhound query`, and live `bloodhound --top`.
 
 ## Measured Performance (`bloodwrk`, Apple Silicon, `--opt 3 --lto thin`)
 
@@ -49,7 +49,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
 ./target/bloodhound --top --target 127.0.0.1:4318
 ./target/bloodhound query endpoints --target 127.0.0.1:4318
 
-# 7. Run the 13-part E2E observability probe
+# 7. Run the 14-part E2E observability probe
 python3 tools/bloodhound_probe.py ./target/bloodhound
 ```
 

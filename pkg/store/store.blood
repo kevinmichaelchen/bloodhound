@@ -374,6 +374,153 @@ pub fn Store.query_endpoints_json(mut s: Store, service_filter: str, since_ms: i
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Returns bucketed time-series JSON for span throughput/errors/HDR percentiles and a selected metric.
+pub fn Store.query_timeseries_json(
+    mut s: Store,
+    now_ms: i64,
+    window_ms: i64,
+    buckets: u64,
+    service_filter: str,
+    metric_name: str,
+) -> str needs { std.sys.Fs } {
+    let nb = if buckets < 6u64 { 6u64 } else if buckets > 60u64 { 60u64 } else { buckets }
+    let win = if window_ms < 60_000i64 { 60_000i64 } else { window_ms }
+    let start_ms = now_ms - win
+    let raw_step = win / nb.to_i64()
+    let step_ms = if raw_step < 1000i64 { 1000i64 } else { raw_step }
+
+    let sp_cnt: Vec<i64> = Vec.with_capacity(nb)
+    let sp_err: Vec<i64> = Vec.with_capacity(nb)
+    let sp_hist: Vec<hdr.HdrHistogram> = Vec.with_capacity(nb)
+    let m_cnt: Vec<i64> = Vec.with_capacity(nb)
+    let m_sum: Vec<f64> = Vec.with_capacity(nb)
+    let m_min: Vec<f64> = Vec.with_capacity(nb)
+    let m_max: Vec<f64> = Vec.with_capacity(nb)
+    for _i in 0u64..nb {
+        sp_cnt.push(0i64)
+        sp_err.push(0i64)
+        sp_hist.push(hdr.HdrHistogram.new())
+        m_cnt.push(0i64)
+        m_sum.push(0.0)
+        m_min.push(0.0)
+        m_max.push(0.0)
+    }
+
+    let metric_names: Vec<str> = []
+    let eff_metric = metric_name.clone()
+
+    let _res: Result<bool, bsqlite.Error> = try {
+        // 1. Span time-series buckets (counts, errors, HDR P50/P95/P99)
+        let rs = if service_filter.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(start_ms)]
+            s.db.query_params(
+                "SELECT ts_ms, duration_us, status_code FROM spans WHERE ts_ms >= ?1 ORDER BY id DESC LIMIT 16384",
+                p.view_of(),
+            )?
+        } else {
+            let p: Vec<bsqlite.OwnedVal> = [txt(service_filter), .Int(start_ms)]
+            s.db.query_params(
+                "SELECT ts_ms, duration_us, status_code FROM spans WHERE service = ?1 AND ts_ms >= ?2 ORDER BY id DESC LIMIT 16384",
+                p.view_of(),
+            )?
+        }
+        for i in 0u64..rs.rows.len() {
+            let row = rs.rows[i]
+            if row.vals.len() < 3u64 { continue }
+            let ts = val_i64(row.vals[0])
+            let dur = val_i64(row.vals[1])
+            let st = val_i64(row.vals[2])
+            let delta = if ts > start_ms { ts - start_ms } else { 0i64 }
+            let bi_i = delta / step_ms
+            let bi = if bi_i < 0i64 { 0u64 } else if bi_i.to_u64() >= nb { nb - 1u64 } else { bi_i.to_u64() }
+            sp_cnt[bi] = sp_cnt[bi] + 1i64
+            if st == 2i64 { sp_err[bi] = sp_err[bi] + 1i64 }
+            sp_hist[bi].record(if dur > 0i64 { dur.to_u64() } else { 0u64 })
+        }
+
+        // 2. Distinct metric names in window (for UI selector)
+        let pm: Vec<bsqlite.OwnedVal> = [.Int(start_ms)]
+        let mn_rs = s.db.query_params(
+            "SELECT DISTINCT name FROM metrics WHERE ts_ms >= ?1 ORDER BY name LIMIT 48",
+            pm.view_of(),
+        )?
+        for i in 0u64..mn_rs.rows.len() {
+            if !mn_rs.rows[i].vals.is_empty() {
+                let nm = val_str(mn_rs.rows[i].vals[0])
+                if !nm.is_empty() { metric_names.push(nm) }
+            }
+        }
+        if eff_metric.is_empty() && !metric_names.is_empty() {
+            eff_metric = metric_names[0].clone()
+        }
+
+        // 3. Selected metric time-series buckets
+        if !eff_metric.is_empty() {
+            let mrs = if service_filter.is_empty() {
+                let mp: Vec<bsqlite.OwnedVal> = [txt(eff_metric), .Int(start_ms)]
+                s.db.query_params(
+                    "SELECT ts_ms, value FROM metrics WHERE name = ?1 AND ts_ms >= ?2 ORDER BY id DESC LIMIT 8192",
+                    mp.view_of(),
+                )?
+            } else {
+                let mp: Vec<bsqlite.OwnedVal> = [txt(eff_metric), txt(service_filter), .Int(start_ms)]
+                s.db.query_params(
+                    "SELECT ts_ms, value FROM metrics WHERE name = ?1 AND service = ?2 AND ts_ms >= ?3 ORDER BY id DESC LIMIT 8192",
+                    mp.view_of(),
+                )?
+            }
+            for i in 0u64..mrs.rows.len() {
+                let row = mrs.rows[i]
+                if row.vals.len() < 2u64 { continue }
+                let ts = val_i64(row.vals[0])
+                let v = val_f64(row.vals[1])
+                let delta = if ts > start_ms { ts - start_ms } else { 0i64 }
+                let bi_i = delta / step_ms
+                let bi = if bi_i < 0i64 { 0u64 } else if bi_i.to_u64() >= nb { nb - 1u64 } else { bi_i.to_u64() }
+                if m_cnt[bi] == 0i64 {
+                    m_min[bi] = v
+                    m_max[bi] = v
+                } else {
+                    if v < m_min[bi] { m_min[bi] = v }
+                    if v > m_max[bi] { m_max[bi] = v }
+                }
+                m_cnt[bi] = m_cnt[bi] + 1i64
+                m_sum[bi] = m_sum[bi] + v
+            }
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"window_ms\":${win},\"bucket_ms\":${step_ms},\"service\":\"")
+    out.push_str(otlp.json_escape(service_filter))
+    out.push_str("\",\"metric\":\"")
+    out.push_str(otlp.json_escape(eff_metric))
+    out.push_str("\",\"metric_names\":[")
+    for i in 0u64..metric_names.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(34u8)
+        out.push_str(otlp.json_escape(metric_names[i]))
+        out.push_byte(34u8)
+    }
+    out.push_str("],\"span_series\":[")
+    for i in 0u64..nb {
+        if i > 0u64 { out.push_byte(44u8) }
+        let b_ts = start_ms + (i.to_i64() * step_ms)
+        let sum = sp_hist[i].summarize()
+        out.push_str("{\"ts_ms\":${b_ts},\"count\":${sp_cnt[i]},\"errors\":${sp_err[i]},\"p50_us\":${sum.p50_us},\"p95_us\":${sum.p95_us},\"p99_us\":${sum.p99_us}}")
+    }
+    out.push_str("],\"metric_series\":[")
+    for i in 0u64..nb {
+        if i > 0u64 { out.push_byte(44u8) }
+        let b_ts = start_ms + (i.to_i64() * step_ms)
+        let avg = if m_cnt[i] > 0i64 { m_sum[i] / m_cnt[i].to_f64() } else { 0.0 }
+        out.push_str("{\"ts_ms\":${b_ts},\"count\":${m_cnt[i]},\"avg\":${avg},\"min\":${m_min[i]},\"max\":${m_max[i]}}")
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 /// Renders Prometheus 0.0.4 lines for per-service HDR latency percentiles (`quantile="0.5|0.95|0.99"`).
 pub fn Store.export_service_hdr_prom(mut s: Store, since_ms: i64) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
