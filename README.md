@@ -8,6 +8,8 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 
 *(Note: `bloodhound` is a Bloodstack observability server — unrelated to SpecterOps's Active Directory security tool.)*
 
+Docs: <https://kevinmichaelchen.github.io/bloodhound/> (source in `site/`, built with [Bloody](https://bloodydocs.com))
+
 ## Run it
 
 ```sh
