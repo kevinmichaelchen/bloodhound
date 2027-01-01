@@ -45,7 +45,7 @@
 - [x] **Bounded multi-chunk client `Readable` drain (`pkg/server/server.blood`):** Drains up to 256 KiB per `Poll` wakeup until `WouldBlock`/EOF so large batched OTLP JSON/Protobuf payloads are never left partially buffered on edge-triggered pollers
 
 ## Next Up (Prioritized Backlog)
-- [ ] **1. Rich trace/log search & generalized metric/P99 alerting:** Filter traces by `service`, `status=error`, `min_duration_ms`, and attributes; alert on any scraped metric or P99 threshold with Slack/Discord/email webhook templates
+- [ ] **1. Rich trace/log search & generalized metric/P99 alerting:** Filter traces by `min_duration_ms` (this fork already filters by `service`, `status=error`, time and attributes) and search logs; alert on any scraped metric or P99 threshold with Slack/Discord/email webhook templates
 - [ ] **2. Built-in host/process metrics (`--host-metrics`):** Collect CPU, RAM, load, disk, and open FDs from `/proc` (Linux) and `sysctl` (macOS) without running `node_exporter`
 - [ ] **3. Downsampled rollups (`1m` / `1h` SQLite buckets):** Keep 30+ days of compact dashboard history alongside short raw-row retention
 - [ ] PromQL range-query subset (`rate()`, `histogram_quantile()`, label matchers)
