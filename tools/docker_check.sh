@@ -24,7 +24,7 @@ docker volume create "$NAME" >/dev/null
 docker run -d $PLATFORM --name "$NAME" --read-only --cap-drop ALL "$IMAGE" --help >/dev/null
 for _ in $(seq 20); do [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = false ] && break; sleep 0.5; done
 [ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$NAME")" = "exited 0" ] || fail "--help does not exit with 0"
-docker logs "$NAME" 2>&1 | grep -q '^Usage:' || fail "--help prints no help"
+docker logs "$NAME" 2>&1 | grep '^Usage:' >/dev/null || fail "--help prints no help"
 docker rm -f "$NAME" >/dev/null
 echo "[PASS] --help prints the help and exits with 0"
 
@@ -38,7 +38,7 @@ URL="http://$(docker port "$NAME" 4318/tcp)"
 NOW="$(date +%s)"
 curl -fsS -X POST "$URL/v1/traces" -H 'Content-Type: application/json' -d '{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"curl"}}]},"scopeSpans":[{"spans":[{"traceId":"0af7651916cd43dd8448eb211c80319c","spanId":"b7ad6b7169203331","name":"json","startTimeUnixNano":"'"$NOW"'000000000","endTimeUnixNano":"'"$NOW"'005000000","attributes":[{"key":"app.org.id","value":{"stringValue":"org_1"}}]}]}]}]}' >/dev/null
 curl -fsS "$URL/api/traces?attr=app.org.id%3Dorg_1" | grep -q 0af7651916cd43dd8448eb211c80319c || fail "JSON trace not found"
-curl -fsS "$URL/" | grep -qi '<html' || fail "no web UI"
+curl -fsS "$URL/" | grep -i '<html' >/dev/null || fail "no web UI"
 echo "[PASS] OTLP/HTTP JSON, search by attribute, web UI"
 
 for MODE in grpc http; do
