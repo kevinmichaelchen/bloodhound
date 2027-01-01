@@ -4,11 +4,18 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore: &docs ['site/**', '**.md', '.github/workflows/docs.yml']
   pull_request:
     branches: [main]
+    paths-ignore: *docs
 
 permissions:
   contents: read
+
+# A newer push to a pull request replaces the run of the one before.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -17,7 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # macOS runners can be out of stock for a long time. Run the checks on a Mac by hand, or start this
+        # workflow by hand. The release workflow builds and probes on macOS too.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
 
     # Blood builds x86-64 code for AVX2 (x86-64-v3) unless told otherwise. v2 also runs on older and emulated CPUs.
     env:
@@ -30,6 +39,7 @@ jobs:
       - name: Install Clang on Linux
         if: runner.os == 'Linux'
         run: |
+          command -v clang && command -v ld.lld && exit 0
           sudo apt-get update
           sudo apt-get install -y clang lld
 
@@ -40,6 +50,14 @@ jobs:
       - name: Setup Blood toolchain (0.0.28)
         if: matrix.os != 'ubuntu-24.04-arm'
         uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      # What the compiler already built. Unchanged code is then not compiled or tested again.
+      - name: Blood cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-0.0.28-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: blood-0.0.28-${{ matrix.os }}-
 
       - name: Check, lint, test, and build
         run: |
