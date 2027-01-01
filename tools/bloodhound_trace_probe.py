@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 from bloodhound_probe import free_port, http_req, stop_proc, wait_ready
 
-TOTAL = 9
+TOTAL = 11
 EXPORT = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
 NOW_MS = int(time.time() * 1000)
 LINKED = "ab" * 16
@@ -258,6 +258,22 @@ def main():
         _, again, _ = start(data)
         assert search(again, "app.org.id=org_1") == everything
         passed(9, "SIGTERM ends the server cleanly, the database is intact and searchable after a restart")
+
+        for path, pick in (("/health", lambda d: d), ("/api/overview", lambda d: d["totals"])):
+            now = pick(json.loads(http_req(again, "GET", path)[1]))
+            db = sqlite3.connect(f"file:{data}/bloodhound.sqlite?mode=ro", uri=True)
+            rows = {k: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for k, t in
+                    (("spans", "spans"), ("metrics", "metrics"), ("logs", "logs"), ("alerts", "alert_events"))}
+            db.close()
+            assert rows["spans"] > 0 and {k: now.get(k + "_stored") for k in rows} == rows, (path, now, rows)
+        passed(10, "after a restart /health and /api/overview count what is stored")
+
+        never = os.path.join(tmp, "never")
+        for cmd in (["server", "--listen", "0.0.0.0:0", "--data", never, "--help"], ["server", "-h"], ["restore", "--help"]):
+            r = subprocess.run([binary, *cmd], capture_output=True, text=True, timeout=5)
+            assert r.returncode == 0 and "Usage:" in r.stdout and "--max-rows" in r.stdout, (cmd, r)
+        assert not os.path.exists(never)
+        passed(11, "--help after other options prints the help and starts nothing")
         print(f"Summary: {TOTAL}/{TOTAL} trace search and link probes passed!")
     finally:
         for p in procs:
