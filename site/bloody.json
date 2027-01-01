@@ -1,0 +1,15 @@
+{
+  "$schema": "https://bloodydocs.com/bloody.schema.json",
+  "title": "bloodhound",
+  "description": "A single-binary OpenTelemetry trace, metric and log viewer, with trace search by attribute.",
+  "origin": "https://kevinmichaelchen.github.io",
+  "root": "/bloodhound",
+  "baseUrl": "",
+  "trailingSlash": true,
+  "content": "content",
+  "github": "https://github.com/kevinmichaelchen/bloodhound",
+  "editUrl": "https://github.com/kevinmichaelchen/bloodhound/edit/main/site/content",
+  "logo": "public/icon.svg",
+  "favicon": "/icon.svg",
+  "footer": "A modified fork of bloodhound 0.1.7, not the original project. MIT licensed."
+}

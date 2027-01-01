@@ -1,0 +1,59 @@
+name: Docs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/docs.yml']
+  pull_request:
+    paths: ['site/**', '.github/workflows/docs.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the docs
+    runs-on: ubuntu-24.04
+    env:
+      BLOODY: 0.3.3
+      BLOODY_SHA256: 5fa04597412bc3924fab70b52ccae61a401847c66992b930d58ca3d586bce6ba
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Bloody
+        run: |
+          curl -fsSL --retry 3 -o bloody.tar.gz "https://github.com/madster456/bloody/releases/download/v${BLOODY}/bloody-${BLOODY}-linux-x64.tar.gz"
+          echo "${BLOODY_SHA256}  bloody.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf bloody.tar.gz -C "$HOME/.local/bin" --strip-components=1 "bloody-${BLOODY}-linux-x64/bloody"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build, which also checks links and components
+        working-directory: site
+        run: bloody build
+
+      - name: Upload the site
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site/out
+          include-hidden-files: true
+
+  deploy:
+    name: Publish to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    concurrency: pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
