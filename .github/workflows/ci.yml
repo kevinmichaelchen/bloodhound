@@ -16,7 +16,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+
+    # Blood builds x86-64 code for AVX2 (x86-64-v3) unless told otherwise. v2 also runs on older and emulated CPUs.
+    env:
+      BLOOD_CPU: ${{ matrix.os == 'ubuntu-24.04' && 'x86-64-v2' || '' }}
 
     steps:
       - name: Checkout
@@ -28,7 +32,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
 
+      - name: Setup Blood toolchain on Linux arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: ./scripts/install-blood-linux-arm64.sh
+
       - name: Setup Blood toolchain (0.0.28)
+        if: matrix.os != 'ubuntu-24.04-arm'
         uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
 
       - name: Check, lint, test, and build
@@ -36,5 +45,12 @@ jobs:
           chmod +x scripts/build.sh
           ./scripts/build.sh
 
-      - name: Run 12-part E2E observability probe
+      - name: Run the E2E observability probe
         run: python3 tools/bloodhound_probe.py ./target/bloodhound
+
+      - name: Run the trace search, link and hostile input probe
+        run: python3 tools/bloodhound_trace_probe.py ./target/bloodhound
+
+      - name: Check the dashboard in headless Chrome
+        if: matrix.os != 'ubuntu-24.04-arm' # the arm64 runners have no Chrome
+        run: node tools/bloodhound_ui_check.mjs ./target/bloodhound

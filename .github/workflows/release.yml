@@ -18,8 +18,14 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
           - os: macos-15
             target: macos-arm64
+
+    # Blood builds x86-64 code for AVX2 (x86-64-v3) unless told otherwise. v2 also runs on older and emulated CPUs.
+    env:
+      BLOOD_CPU: ${{ matrix.os == 'ubuntu-24.04' && 'x86-64-v2' || '' }}
 
     steps:
       - name: Checkout
@@ -31,13 +37,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
 
+      - name: Setup Blood toolchain on Linux arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: ./scripts/install-blood-linux-arm64.sh
+
       - name: Setup Blood toolchain (0.0.28)
+        if: matrix.os != 'ubuntu-24.04-arm'
         uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
 
       - name: Build and package release tarball
         run: |
           chmod +x scripts/build.sh
           ./scripts/build.sh
+          python3 tools/bloodhound_trace_probe.py ./target/bloodhound
           TAR="bloodhound-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           tar -czf "$TAR" -C target bloodhound
           if command -v sha256sum >/dev/null 2>&1; then
@@ -59,6 +71,12 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-tags: true
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -78,4 +96,50 @@ jobs:
             dist/bloodhound-*.tar.gz.sha256 \
             dist/SHA256SUMS.txt \
             --title "bloodhound ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --verify-tag \
+            --notes-from-tag
+
+  image:
+    name: Publish Docker image
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Unpack the release binaries
+        run: |
+          (cd dist && sha256sum -c ./*linux*.sha256)
+          mkdir -p dist/amd64 dist/arm64 dist/data
+          tar -xzf dist/bloodhound-*-linux-x86_64.tar.gz -C dist/amd64
+          tar -xzf dist/bloodhound-*-linux-arm64.tar.gz -C dist/arm64
+
+      - name: Build and test the image
+        run: |
+          docker buildx create --use
+          docker buildx build --load -t bloodhound:test .
+          ./tools/docker_check.sh bloodhound:test
+
+      - name: Push the multi-arch image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --push \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+          docker buildx imagetools inspect "$IMAGE:$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
