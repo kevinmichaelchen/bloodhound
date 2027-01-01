@@ -1,0 +1,198 @@
+namespace bhstore
+
+priv fn tspan(trace: str, parent: str, service: str, start_ms: i64, status: i64, attrs: str) -> otlp.Span {
+    otlp.Span {
+        trace_id: trace.clone(), span_id: "s1", parent_span_id: parent.clone(), service: service.clone(),
+        name: "${service}.call", kind: 2i64, start_ns: start_ms * 1_000_000i64, end_ns: start_ms * 1_000_000i64 + 5_000_000i64,
+        duration_us: 5000i64, status_code: status, status_msg: "", attrs_json: attrs.clone(),
+    }
+}
+
+priv fn attr(s: str) -> otlp.Attr {
+    otlp.Attr.parse(s) ?? otlp.Attr { key: "", value: "" }
+}
+
+/// The ids found, in order, separated by spaces.
+priv fn ids(mut s: Store, q: TraceQuery) -> str needs { std.sys.Fs } {
+    let json = s.query_traces_json(q)
+    let out = ""
+    let _ok = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(json)).field("traces")?
+        while c.next_elem()? is .Some(t) {
+            if !out.is_empty() { out.push(" ") }
+            out.push(t.field("trace_id")?.as_str()?)
+        }
+        true
+    } catch { std.json.Bad { .. } => { out = "BAD JSON: $json"; false } }
+    out
+}
+
+priv fn count(mut s: Store, table: str) -> i64 needs { std.sys.Fs } {
+    let n: Result<i64, bsqlite.Error> = try { .Ok(val_i64(s.db.query("SELECT COUNT(*) FROM ${table}")?.rows[0].vals[0])) } catch { e => .Err(e) }
+    match n { .Ok(v) => v, .Err(_) => -1i64 }
+}
+
+priv const T0: i64 = 1_700_000_000_000
+
+test "search combines attributes, resource attributes, service, errors and time" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = Store.open("/search")?
+            let a1 = tspan("a", "", "web", T0, 1i64, "{\"app.org.id\":\"org-7\"}")
+            a1.resource_json = "{\"deployment.environment.name\":\"dev\"}"
+            let a2 = tspan("a", "s1", "billing", T0 + 1i64, 2i64, "{\"app.workflow.id\":\"wf 1=x\",\"n\":200}")
+            let b = tspan("b", "", "web", T0 + 60_000i64, 1i64, "{\"app.org.id\":\"org-7\"}")
+            let c = tspan("c", "", "billing", T0 + 120_000i64, 1i64, "{\"app.org.id\":\"org-8\"}")
+            assert s.insert_spans([a1], T0) == 1u64
+            assert s.insert_spans([b, c], T0) == 2u64
+            // The rest of a trace may arrive later, in another request.
+            assert s.insert_spans([a2], T0) == 1u64
+
+            assert ids(mut s, TraceQuery {}) == "c b a"
+            assert ids(mut s, TraceQuery { limit: 2u64 }) == "c b"
+            assert ids(mut s, TraceQuery { attrs: [attr("app.org.id=org-7")] }) == "b a"
+            assert ids(mut s, TraceQuery { attrs: [attr("app.org.id=org-7")], limit: 1u64 }) == "b"
+            assert ids(mut s, TraceQuery { attrs: [attr("app.org.id=org")] }) == ""
+            assert ids(mut s, TraceQuery { attrs: [attr("n=200")] }) == "a"
+            assert ids(mut s, TraceQuery { attrs: [attr("deployment.environment.name=dev")] }) == "a"
+            // Conditions may be met by different spans of a trace.
+            assert ids(mut s, TraceQuery { attrs: [attr("app.org.id=org-7"), attr("app.workflow.id=wf 1=x")] }) == "a"
+            assert ids(mut s, TraceQuery { attrs: [attr("app.org.id=org-8"), attr("app.workflow.id=wf 1=x")] }) == ""
+            assert ids(mut s, TraceQuery { service: "billing" }) == "c a"
+            assert ids(mut s, TraceQuery { service: "billing", attrs: [attr("app.org.id=org-7")] }) == "a"
+            assert ids(mut s, TraceQuery { errors_only: true }) == "a"
+            assert ids(mut s, TraceQuery { errors_only: true, attrs: [attr("app.org.id=org-8")] }) == ""
+            assert ids(mut s, TraceQuery { since_ms: T0 + 60_000i64, attrs: [attr("app.org.id=org-7")] }) == "b"
+            assert ids(mut s, TraceQuery { until_ms: T0 + 59_999i64, attrs: [attr("app.org.id=org-7")] }) == "a"
+            assert ids(mut s, TraceQuery { since_ms: T0 + 1i64, until_ms: T0 + 60_000i64 }) == "b"
+            // Text from outside is only ever hashed or bound.
+            assert ids(mut s, TraceQuery { service: "x' OR '1'='1", attrs: [attr("a'); DROP TABLE spans;--=1")] }) == ""
+            assert ids(mut s, TraceQuery { since_ms: std.i64.MAX, until_ms: std.i64.MIN }) == ""
+
+            let list = s.query_traces_json(TraceQuery { attrs: [attr("n=200")] })
+            assert list == "{\"traces\":[{\"trace_id\":\"a\",\"service\":\"web\",\"name\":\"web.call\",\"spans\":2,\"errors\":1,\"duration_us\":6000,\"status_code\":2,\"ts_ms\":1700000000000}]}"
+            s.close()
+        }
+    }
+}
+
+test "a trace is named after its root, or its earliest span until the root arrives" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = Store.open("/root")?
+            let _ = s.insert_spans([tspan("t", "p", "late", T0 + 9i64, 1i64, "{}"), tspan("t", "p", "early", T0 + 5i64, 1i64, "{}")], T0)
+            assert s.query_traces_json(TraceQuery {}).contains("\"service\":\"early\"")
+            let _ = s.insert_spans([tspan("t", "", "root", T0 + 7i64, 1i64, "{}")], T0)
+            let _ = s.insert_spans([tspan("t", "p", "first", T0, 1i64, "{}")], T0)
+            assert s.query_traces_json(TraceQuery {}).contains("\"service\":\"root\"")
+            s.close()
+        }
+    }
+}
+
+test "trace detail returns links and resource attributes, redacted when asked" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = Store.open("/detail")?
+            let sp = tspan("t", "", "web", T0, 1i64, "{}")
+            sp.links_json = "[{\"trace_id\":\"u\",\"span_id\":\"v\",\"attributes\":{\"token\":\"s3cret\"}}]"
+            sp.resource_json = "{\"host.name\":\"h1\",\"api_key\":\"s3cret\"}"
+            let _ = s.insert_spans([sp], T0)
+            let open = s.query_trace_detail_json("t", false)
+            assert open.contains("\"links\":[{\"trace_id\":\"u\",\"span_id\":\"v\",\"attributes\":{\"token\":\"s3cret\"}}]")
+            assert open.contains("\"resource\":{\"host.name\":\"h1\",\"api_key\":\"s3cret\"}")
+            let hidden = s.query_trace_detail_json("t", true)
+            assert hidden.contains("\"trace_id\":\"u\"") && hidden.contains("\"host.name\":\"h1\"")
+            assert !hidden.contains("s3cret")
+            s.close()
+        }
+    }
+}
+
+test "a database from 0.1.7 gains the index, and a second open keeps it" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let _ = try { std.sys.Fs.make_dir_all("/old")?; true } catch { std.sys.IoError { .. } => false }
+            let db = bsqlite.Database.open_rw("/old/bloodhound.sqlite")?
+            let _ = exec_ok(mut db, "CREATE TABLE spans (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_span_id TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, kind INTEGER NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, duration_us INTEGER NOT NULL, status_code INTEGER NOT NULL, status_msg TEXT NOT NULL, attrs_json TEXT NOT NULL)")
+            let _ = exec_ok(mut db, "BEGIN")
+            for i in 0i64..4500i64 {
+                let p: Vec<bsqlite.OwnedVal> = [.Int(T0 + i), txt("t${i / 3i64}"), txt("{\"org\":\"o${i % 9i64}\"}")]
+                let _ = exec_params_ok(mut db, "INSERT INTO spans (ts_ms, trace_id, span_id, parent_span_id, service, name, kind, start_ns, end_ns, duration_us, status_code, status_msg, attrs_json) VALUES (?1, ?2, 's', '', 'web', 'op', 1, ?1 * 1000000, ?1 * 1000000 + 1000, 1, 1, '', ?3)", p.view_of())
+            }
+            let _ = exec_ok(mut db, "COMMIT")
+            db.close()
+            for _round in 0..2 {
+                let s = Store.open("/old")?
+                assert s.span_rows == 4500i64 && count(mut s, "traces") == 1500i64
+                assert ids(mut s, TraceQuery { attrs: [attr("org=o8")], limit: 2u64 }) == "t1499 t1496"
+                assert s.query_trace_detail_json("t1499", false).contains("\"links\":[],")
+                s.close()
+            }
+            let s = Store.open("/old")?
+            assert s.insert_spans([tspan("new", "", "web", T0 + 9000i64, 1i64, "{\"org\":\"o8\"}")], T0) == 1u64
+            assert ids(mut s, TraceQuery { attrs: [attr("org=o8")], limit: 2u64 }) == "new t1499"
+            s.close()
+        }
+    }
+}
+
+test "pruning keeps the newest spans, drops old traces and cleans the index" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = Store.open("/prune")?
+            let now = T0 + 7_200_000i64
+            for t in 0i64..50i64 {
+                let batch: Vec<otlp.Span> = []
+                for i in 0i64..100i64 {
+                    let sp = tspan("t${t * 100i64 + i}", "", "web", T0 + t * 60_000i64 + i, 1i64, "{\"n\":${i},\"u\":\"${t}-${i}\"}")
+                    sp.resource_json = "{\"batch\":\"${t}\"}"
+                    batch.push(sp)
+                }
+                assert s.insert_spans(batch.view_of(), now) == 100u64
+            }
+            assert !s.is_over(5000u64) && s.is_over(4000u64)
+            while s.prune(now, 24u64, 3000u64) {}
+            assert s.span_rows == 3000i64 && count(mut s, "spans") == 3000i64 && count(mut s, "traces") == 3000i64
+            assert count(mut s, "resources") == 30i64
+            assert ids(mut s, TraceQuery { attrs: [attr("u=19-99")] }) == ""
+            assert ids(mut s, TraceQuery { attrs: [attr("u=20-0")] }) == "t2000"
+            // Everything started more than an hour before `now`.
+            while s.prune(now, 1u64, 0u64) {}
+            assert s.span_rows == 0i64 && count(mut s, "traces") == 0i64
+            assert ids(mut s, TraceQuery {}) == ""
+            // Only the open segment keeps index rows, and trace numbers are not used twice.
+            assert count(mut s, "trace_segs") <= 1i64
+            let next = s.next_trace
+            s.close()
+            let again = Store.open("/prune")?
+            assert again.next_trace >= next - TRACES_PER_SEG && again.next_trace > 4096i64
+            let _ = again.insert_spans([tspan("z", "", "web", now, 1i64, "{\"n\":1}")], now)
+            assert ids(mut again, TraceQuery { attrs: [attr("n=1")] }) == "z"
+            again.close()
+        }
+    }
+}
+
+test "hostile span values are stored without a trap" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = Store.open("/hostile")?
+            let big = tspan("", "", "", 0i64, std.i64.MIN, "{\"a\":")
+            big.end_ns = std.i64.MAX
+            let neg = tspan("", "", "", 0i64, std.i64.MAX, "nonsense")
+            neg.start_ns = std.i64.MIN
+            neg.end_ns = std.i64.MIN
+            neg.links_json = "garbage"
+            neg.resource_json = "{"
+            let far = tspan("f", "", "x", 0i64, 2i64, "{}")
+            far.start_ns = std.i64.MAX
+            far.end_ns = std.i64.MAX
+            assert s.insert_spans([big, neg, far], T0) == 3u64
+            let _ = s.query_traces_json(TraceQuery { errors_only: true })
+            assert s.query_trace_detail_json("", true).contains("\"links\":[]")
+            let _ = s.prune(T0, std.u64.MAX, std.u64.MAX)
+            s.close()
+        }
+    }
+}

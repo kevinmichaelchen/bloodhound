@@ -99,10 +99,14 @@ priv fn decode_any_value(buf: [u8]) -> (str, bool) {
             return (if b != 0u64 { "true" } else { "false" }, true)
         } else if fnum == 3u64 && wtype == 0u64 {
             let .Some(n) = pb_read_varint(buf, mut pos) else { break }
-            return ("${n.to_i64()}", true)
+            let v = n.to_i64()
+            // Past 2^53 a JSON number loses digits in the browser.
+            return ("$v", v > -9_007_199_254_740_992i64 && v < 9_007_199_254_740_992i64)
         } else if fnum == 4u64 && wtype == 1u64 {
             let .Some(bits) = pb_read_fixed64(buf, mut pos) else { break }
-            return ("${f64.from_bits(bits)}", true)
+            let v = f64.from_bits(bits)
+            // JSON has no NaN or infinity: keep them as text.
+            return ("$v", v - v == 0.0)
         } else if fnum == 7u64 && wtype == 2u64 {
             let .Some((s, e)) = pb_read_len_slice(buf, mut pos) else { break }
             return (bytes_to_hex_lower(buf[s..e]), false)
@@ -161,9 +165,15 @@ priv fn format_pb_kvs_json(kvs: [PbKv]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Extracts `service.name` from `opentelemetry.proto.resource.v1.Resource`.
 priv fn decode_resource_service(buf: [u8]) -> str {
+    let (svc, _j) = decode_resource(buf)
+    svc
+}
+
+/// Returns `service.name` and the flat attribute object of `opentelemetry.proto.resource.v1.Resource`.
+priv fn decode_resource(buf: [u8]) -> (str, str) {
     let svc = "unknown"
+    let kvs: Vec<PbKv> = []
     let pos = 0u64
     while pos < buf.len() {
         let .Some((fnum, wtype)) = pb_read_tag(buf, mut pos) else { break }
@@ -171,13 +181,38 @@ priv fn decode_resource_service(buf: [u8]) -> str {
             let .Some((s, e)) = pb_read_len_slice(buf, mut pos) else { break }
             let kv = decode_kv(buf[s..e])
             if kv.key == "service.name" && !kv.val.is_empty() {
-                svc = kv.val
+                svc = kv.val.clone()
+            }
+            kvs.push(kv)
+        } else {
+            if !pb_skip_field(buf, mut pos, wtype) { break }
+        }
+    }
+    (svc, format_pb_kvs_json(kvs.view_of()))
+}
+
+/// Decodes one `Span.Link` into `links`.
+priv fn decode_pb_link(buf: [u8], mut links: LinkList) {
+    let tid = ""
+    let sid = ""
+    let kvs: Vec<PbKv> = []
+    let pos = 0u64
+    while pos < buf.len() {
+        let .Some((fnum, wtype)) = pb_read_tag(buf, mut pos) else { break }
+        if (fnum == 1u64 || fnum == 2u64 || fnum == 4u64) && wtype == 2u64 {
+            let .Some((s, e)) = pb_read_len_slice(buf, mut pos) else { break }
+            if fnum == 1u64 {
+                tid = bytes_to_hex_lower(buf[s..e])
+            } else if fnum == 2u64 {
+                sid = bytes_to_hex_lower(buf[s..e])
+            } else {
+                kvs.push(decode_kv(buf[s..e]))
             }
         } else {
             if !pb_skip_field(buf, mut pos, wtype) { break }
         }
     }
-    svc
+    links.add(tid, sid, format_pb_kvs_json(kvs.view_of()))
 }
 
 priv fn decode_pb_status(buf: [u8]) -> (i64, str) {
@@ -199,7 +234,7 @@ priv fn decode_pb_status(buf: [u8]) -> (i64, str) {
     (code, msg)
 }
 
-priv fn decode_pb_span(buf: [u8], service: str, now_ms: i64) -> Option<Span> {
+priv fn decode_pb_span(buf: [u8], service: str, resource_json: str, now_ms: i64) -> Option<Span> {
     let trace_id = ""
     let span_id = ""
     let parent_span_id = ""
@@ -210,6 +245,7 @@ priv fn decode_pb_span(buf: [u8], service: str, now_ms: i64) -> Option<Span> {
     let status_code = 0i64
     let status_msg = ""
     let kvs: Vec<PbKv> = []
+    let links = LinkList.new()
 
     let pos = 0u64
     while pos < buf.len() {
@@ -238,6 +274,9 @@ priv fn decode_pb_span(buf: [u8], service: str, now_ms: i64) -> Option<Span> {
         } else if fnum == 9u64 && wtype == 2u64 {
             let .Some((s, e)) = pb_read_len_slice(buf, mut pos) else { break }
             kvs.push(decode_kv(buf[s..e]))
+        } else if fnum == 13u64 && wtype == 2u64 {
+            let .Some((s, e)) = pb_read_len_slice(buf, mut pos) else { break }
+            decode_pb_link(buf[s..e], mut links)
         } else if fnum == 15u64 && wtype == 2u64 {
             let .Some((s, e)) = pb_read_len_slice(buf, mut pos) else { break }
             let (sc, sm) = decode_pb_status(buf[s..e])
@@ -252,7 +291,7 @@ priv fn decode_pb_span(buf: [u8], service: str, now_ms: i64) -> Option<Span> {
         return .None
     }
     if start_ns == 0i64 { start_ns = now_ms * 1_000_000i64 }
-    if end_ns < start_ns { end_ns = start_ns }
+    let (start_ns, end_ns) = span_times(start_ns, end_ns)
     let dur_us = (end_ns - start_ns) / 1000i64
     .Some(Span {
         trace_id,
@@ -267,6 +306,8 @@ priv fn decode_pb_span(buf: [u8], service: str, now_ms: i64) -> Option<Span> {
         status_code,
         status_msg,
         attrs_json: format_pb_kvs_json(kvs.view_of()),
+        links_json: links.json(),
+        resource_json: resource_json.clone(),
     })
 }
 
@@ -281,12 +322,15 @@ pub fn parse_otlp_traces_proto(body: [u8], now_ms: i64) -> Vec<Span> {
             let rs_buf = body[rs_s..rs_e]
             // Pass 1: find resource service.name (field 1)
             let svc = "unknown"
+            let res_json = "{}"
             let p1 = 0u64
             while p1 < rs_buf.len() {
                 let .Some((rf, rw)) = pb_read_tag(rs_buf, mut p1) else { break }
                 if rf == 1u64 && rw == 2u64 {
                     let .Some((s, e)) = pb_read_len_slice(rs_buf, mut p1) else { break }
-                    svc = decode_resource_service(rs_buf[s..e])
+                    let (s_name, rj) = decode_resource(rs_buf[s..e])
+                    svc = s_name
+                    res_json = rj
                 } else {
                     if !pb_skip_field(rs_buf, mut p1, rw) { break }
                 }
@@ -303,7 +347,7 @@ pub fn parse_otlp_traces_proto(body: [u8], now_ms: i64) -> Vec<Span> {
                         let .Some((sf, sw)) = pb_read_tag(ss_buf, mut sp) else { break }
                         if sf == 2u64 && sw == 2u64 {
                             let .Some((span_s, span_e)) = pb_read_len_slice(ss_buf, mut sp) else { break }
-                            if decode_pb_span(ss_buf[span_s..span_e], svc, now_ms) is .Some(span) {
+                            if decode_pb_span(ss_buf[span_s..span_e], svc, res_json, now_ms) is .Some(span) {
                                 out.push(span)
                             }
                         } else {
@@ -613,6 +657,15 @@ pub enum GrpcFrameError {
     CompressedUnsupported
 }
 
+priv const MAX_UNZIPPED: u64 = 33_554_432u64
+
+/// Expands a gzip body, the default of the OpenTelemetry Collector's exporters. `.None` for
+/// anything else, and for more than 32 MiB of output.
+pub fn gunzip(body: [u8]) -> Option<Vec<u8>> {
+    let r: Result<Vec<u8>, std.compress.gzip.Error> = try { .Ok(std.compress.gzip.decompress(body, MAX_UNZIPPED)?) } catch { e => .Err(e) }
+    (move r).ok()
+}
+
 /// Unwraps one or more gRPC Length-Prefixed-Message frames (`[compressed:1][len:4 BE][payload:len]`).
 pub fn unwrap_grpc_frames(body: [u8]) -> Vec<Vec<u8>> fails { GrpcFrameError } {
     let frames: Vec<Vec<u8>> = []
@@ -622,7 +675,7 @@ pub fn unwrap_grpc_frames(body: [u8]) -> Vec<Vec<u8>> fails { GrpcFrameError } {
             fail GrpcFrameError.Truncated
         }
         let comp = body[pos]
-        if comp != 0u8 {
+        if comp > 1u8 {
             fail GrpcFrameError.CompressedUnsupported
         }
         let ln = (body[pos + 1u64].to_u64() << 24u64)
@@ -635,6 +688,10 @@ pub fn unwrap_grpc_frames(body: [u8]) -> Vec<Vec<u8>> fails { GrpcFrameError } {
         }
         let msg: Vec<u8> = Vec.with_capacity(ln)
         for i in 0u64..ln { msg.push(body[pos + i]) }
+        if comp == 1u8 {
+            let .Some(plain) = gunzip(msg.view_of()) else { fail GrpcFrameError.CompressedUnsupported }
+            msg = plain
+        }
         frames.push(move msg)
         pos = pos + ln
     }
@@ -705,6 +762,13 @@ test "parse_otlp_traces_proto decodes ExportTraceServiceRequest" {
     pb_test_fixed64(mut sp, 8u64, 1_700_000_000_002_500_000u64)
     let attr = pb_test_kv_str("http.method", "GET")
     pb_test_bytes(mut sp, 9u64, attr.view_of())
+    let lk: Vec<u8> = []
+    pb_test_bytes(mut lk, 1u64, pid)
+    pb_test_bytes(mut lk, 2u64, sid)
+    let lattr = pb_test_kv_str("link.kind", "shared")
+    pb_test_bytes(mut lk, 4u64, lattr.view_of())
+    pb_test_bytes(mut sp, 13u64, lk.view_of())
+    pb_test_bytes(mut sp, 13u64, [0x0au8, 0xffu8, 0x01u8])
     pb_test_bytes(mut sp, 15u64, st.view_of())
 
     let ss: Vec<u8> = []
@@ -729,6 +793,44 @@ test "parse_otlp_traces_proto decodes ExportTraceServiceRequest" {
     assert spans[0].status_code == 2i64
     assert spans[0].status_msg == "boom"
     assert spans[0].attrs_json.contains("http.method")
+    assert spans[0].links_json == "[{\"trace_id\":\"0102030405060708\",\"span_id\":\"1122334455667788\",\"attributes\":{\"link.kind\":\"shared\"}}]"
+    assert spans[0].resource_json == "{\"service.name\":\"go-grpc-app\"}"
+
+    // Cut anywhere, the message must parse to something without a trap.
+    for cut in 0u64..req.len() {
+        let _ = parse_otlp_traces_proto(req[0u64..cut], 1_700_000_000_000i64)
+    }
+    // So must every single-byte change.
+    for at in 0u64..req.len() {
+        let bent = req.clone()
+        bent[at] = bent[at] ^ 0xffu8
+        let _ = parse_otlp_traces_proto(bent.view_of(), 1_700_000_000_000i64)
+    }
+}
+
+test "protobuf numbers that JSON cannot hold are kept as text" {
+    let nan: Vec<u8> = []
+    pb_test_fixed64(mut nan, 4u64, 0x7ff8000000000000u64)
+    let (_n, nan_raw) = decode_any_value(nan.view_of())
+    assert !nan_raw
+    let inf: Vec<u8> = []
+    pb_test_fixed64(mut inf, 4u64, 0x7ff0000000000000u64)
+    let (_i, inf_raw) = decode_any_value(inf.view_of())
+    assert !inf_raw
+    let big: Vec<u8> = []
+    pb_test_varint(mut big, (3u64 << 3u64) | 0u64)
+    pb_test_varint(mut big, 9_223_372_036_854_775_807u64)
+    let (b, big_raw) = decode_any_value(big.view_of())
+    assert b == "9223372036854775807" && !big_raw
+}
+
+test "protobuf span times at both ends of the range do not trap" {
+    let sp: Vec<u8> = []
+    pb_test_bytes(mut sp, 1u64, [1u8, 2u8])
+    pb_test_fixed64(mut sp, 7u64, 0x8000000000000000u64)
+    pb_test_fixed64(mut sp, 8u64, 0x7fffffffffffffffu64)
+    let .Some(s) = decode_pb_span(sp.view_of(), "x", "{}", 1i64) else { assert false; return }
+    assert s.start_ns == 0i64 && s.end_ns == 9_223_372_036_854_775_807i64
 }
 
 test "parse_otlp_metrics_proto and parse_otlp_logs_proto decode wire messages" {
@@ -798,4 +900,16 @@ test "unwrap_grpc_frames handles valid, truncated, and compressed frames" {
         GrpcFrameError.Truncated => false
     }
     assert c_err
+
+    let zipped = std.compress.gzip.compress([10u8, 20u8, 30u8])
+    let framed: Vec<u8> = [1u8, 0u8, 0u8, 0u8, zipped.len().to_u8()]
+    for b in zipped { framed.push(b) }
+    let plain = unwrap_grpc_frames(framed.view_of())?
+    assert plain.len() == 1u64 && plain[0].len() == 3u64 && plain[0][2] == 30u8
+    for cut in 0u64..zipped.len() { assert gunzip(zipped[0u64..cut]).is_none() }
+}
+
+test "gunzip stops at its output limit" {
+    let big = std.compress.gzip.compress(Vec.filled<u8>(MAX_UNZIPPED + 1u64, 0u8).view_of())
+    assert gunzip(big.view_of()).is_none()
 }

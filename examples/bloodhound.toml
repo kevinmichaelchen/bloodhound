@@ -2,7 +2,7 @@
 listen = "127.0.0.1:4318"
 data_dir = "./bloodhound_data"
 retention_hours = 24
-max_rows_per_table = 50000
+max_rows_per_table = 1000000
 # Fail-closed public read-only dashboard mode for Bloodmist clusters:
 # readonly_ui = true
 # ingest_token = "change-me"

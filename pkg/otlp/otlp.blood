@@ -1,7 +1,7 @@
 /// Pure sans-I/O OTLP/HTTP JSON (traces, metrics, logs), Prometheus 0.0.4, and NDJSON parsers.
 namespace otlp
 
-pub const BLOODHOUND_VERSION: str = "0.1.7"
+pub const BLOODHOUND_VERSION: str = "0.1.7-fork.1"
 
 pub struct Span {
     pub trace_id: str
@@ -16,6 +16,8 @@ pub struct Span {
     pub status_code: i64
     pub status_msg: str
     pub attrs_json: str
+    pub links_json: str = "[]"
+    pub resource_json: str = "{}"
 }
 
 pub struct MetricSample {
@@ -172,24 +174,29 @@ priv fn parse_otlp_attrs(mut cur: std.json.Cursor) -> (str, str) {
     (svc, std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn parse_resource_service(mut cur: std.json.Cursor) -> Option<str> {
+/// Returns the `service.name` and the flat attribute object of an OTLP `resource`.
+priv fn parse_resource(mut cur: std.json.Cursor) -> (str, str) {
     try {
-        if !(cur.kind()? is .Object) { return .None }
+        if !(cur.kind()? is .Object) { return ("", "{}") }
         while cur.next_field()? is .Some(f) {
             let fk = std.text.from_utf8_lossy(f.key_raw)
             if fk == "attributes" {
                 let fv = f.value
-                let (svc, _j) = parse_otlp_attrs(mut fv)
-                if !svc.is_empty() { return .Some(svc) }
+                return parse_otlp_attrs(mut fv)
             }
         }
-        .None
+        ("", "{}")
     } catch {
-        std.json.Bad { .. } => .None
+        std.json.Bad { .. } => ("", "{}")
     }
 }
 
-priv fn parse_one_span(mut cur: std.json.Cursor, service: str) -> Option<Span> {
+priv fn parse_resource_service(mut cur: std.json.Cursor) -> Option<str> {
+    let (svc, _j) = parse_resource(mut cur)
+    if svc.is_empty() { .None } else { .Some(svc) }
+}
+
+priv fn parse_one_span(mut cur: std.json.Cursor, service: str, resource_json: str) -> Option<Span> {
     try {
         if !(cur.kind()? is .Object) { return .None }
         let trace_id = ""
@@ -202,6 +209,7 @@ priv fn parse_one_span(mut cur: std.json.Cursor, service: str) -> Option<Span> {
         let status_code = 0i64
         let status_msg = ""
         let attrs_json = "{}"
+        let links_json = "[]"
         while cur.next_field()? is .Some(f) {
             let fk = std.text.from_utf8_lossy(f.key_raw)
             let fv = f.value
@@ -222,6 +230,8 @@ priv fn parse_one_span(mut cur: std.json.Cursor, service: str) -> Option<Span> {
             } else if fk == "attributes" {
                 let (_s, aj) = parse_otlp_attrs(mut fv)
                 attrs_json = aj
+            } else if fk == "links" {
+                links_json = parse_links(mut fv)
             } else if fk == "status" && (fv.kind()? is .Object) {
                 while fv.next_field()? is .Some(sf) {
                     let sfk = std.text.from_utf8_lossy(sf.key_raw)
@@ -241,8 +251,8 @@ priv fn parse_one_span(mut cur: std.json.Cursor, service: str) -> Option<Span> {
             }
         }
         if trace_id.is_empty() || span_id.is_empty() { return .None }
-        let dur_ns = if end_ns > start_ns { end_ns - start_ns } else { 0i64 }
-        let dur_us = dur_ns / 1000i64
+        let (start_ns, end_ns) = span_times(start_ns, end_ns)
+        let dur_us = (end_ns - start_ns) / 1000i64
         .Some(Span {
             trace_id,
             span_id,
@@ -256,6 +266,8 @@ priv fn parse_one_span(mut cur: std.json.Cursor, service: str) -> Option<Span> {
             status_code,
             status_msg,
             attrs_json,
+            links_json,
+            resource_json: resource_json.clone(),
         })
     } catch {
         std.json.Bad { .. } => .None
@@ -276,12 +288,15 @@ pub fn parse_otlp_traces(body: [u8]) -> Vec<Span> {
                 let rs_c = rs
                 if !(rs_c.kind()? is .Object) { continue }
                 let svc = "unknown"
+                let res_json = "{}"
                 let scope_spans_cursors: Vec<std.json.Cursor> = []
                 while rs_c.next_field()? is .Some(rsf) {
                     let rsk = std.text.from_utf8_lossy(rsf.key_raw)
                     let rsv = rsf.value
                     if rsk == "resource" {
-                        if parse_resource_service(mut rsv) is .Some(s) { svc = s }
+                        let (s, rj) = parse_resource(mut rsv)
+                        if !s.is_empty() { svc = s }
+                        res_json = rj
                     } else if rsk == "scopeSpans" || rsk == "instrumentationLibrarySpans" {
                         scope_spans_cursors.push(rsv)
                     }
@@ -298,7 +313,7 @@ pub fn parse_otlp_traces(body: [u8]) -> Vec<Span> {
                             if ssk != "spans" || !(ssv.kind()? is .Array) { continue }
                             while ssv.next_elem()? is .Some(sp) {
                                 let sp_c = sp
-                                match parse_one_span(mut sp_c, svc) {
+                                match parse_one_span(mut sp_c, svc, res_json) {
                                     .Some(parsed) => out.push(parsed)
                                     .None => {}
                                 }

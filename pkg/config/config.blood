@@ -80,7 +80,7 @@ pub fn Config.defaults() -> Config {
         b4_secret_key: "",
         snapshot_interval_sec: 0u64,
         retention_hours: 24u64,
-        max_rows_per_table: 50_000u64,
+        max_rows_per_table: 1_000_000u64,
         webhook_url: "",
         scrapes: [],
         monitors: [],

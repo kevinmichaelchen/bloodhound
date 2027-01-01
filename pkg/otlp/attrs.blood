@@ -1,0 +1,216 @@
+/// Attribute search keys, span links and span times (pure, no I/O).
+///
+/// `bhstore` indexes one 64-bit hash per `key=value` pair, so a search never needs the
+/// attribute text and never builds SQL from it.
+namespace otlp
+
+/// Attributes of one span or resource that are searchable. The OpenTelemetry SDKs stop at 128.
+pub const MAX_INDEXED_ATTRS: u64 = 256
+priv const MAX_LINKS: u64 = 128
+
+pub struct Attr {
+    pub key: str
+    pub value: str
+}
+
+/// What a search can ask of a trace, next to its time range.
+@derive(Copy)
+pub enum TermKind {
+    Attribute
+    Service
+    Error
+}
+
+/// Hashes one searchable fact. The key is public and fixed: hashes are stored in the database.
+pub fn term_hash(kind: TermKind, key: str, value: str) -> i64 {
+    let b = std.bytes.Bytes.with_capacity(key.len() + value.len() + 9u64)
+    b.push_byte(match kind { .Attribute => 97u8, .Service => 115u8, .Error => 101u8 })
+    // The length keeps `a` = `b=c` apart from `a=b` = `c`.
+    b.push_u64_le(key.len())
+    b.push_str(key)
+    b.push_str(value)
+    std.crypto.siphash24(0x626c6f6f64686f75u64, 0x6e642d6174747273u64, b.view_of()).to_i64()
+}
+
+/// The text of a JSON object key as the cursor shows it, with its escapes resolved.
+priv fn decode_json_key(raw: [u8]) -> str {
+    for i in 0u64..raw.len() {
+        if raw[i] == 92u8 {
+            let q = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+            q.push_byte(34u8)
+            q.push_bytes(raw)
+            q.push_byte(34u8)
+            return try { std.json.Cursor.new(q.view_of()).as_str()? } catch {
+                std.json.Bad { .. } => std.text.from_utf8_lossy(raw)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Adds the search hash of each pair in a flat attribute object (`attrs_json`) to `out`.
+pub fn attr_hashes(attrs_json: str, mut out: Vec<i64>) {
+    let n = 0u64
+    let _ok = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(attrs_json))
+        if !(c.kind()? is .Object) { return }
+        while c.next_field()? is .Some(f) {
+            if n >= MAX_INDEXED_ATTRS { break }
+            let v = if f.value.kind()? is .Str { f.value.as_str()? } else { std.text.from_utf8_lossy(f.value.raw()?) }
+            out.push(term_hash(.Attribute, decode_json_key(f.key_raw), v))
+            n = n + 1u64
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Splits `key=value` at its first `=`.
+pub fn Attr.parse(s: str) -> Option<Attr> {
+    let b = std.bytes.of_str(s)
+    let at = std.bytes.find_byte(b, 0u64, b.len(), 61u8)
+    if at == 0u64 || at >= b.len() { return .None }
+    .Some(Attr {
+        key: std.text.from_utf8_lossy(b[0u64..at]),
+        value: std.text.from_utf8_lossy(b[(at + 1u64)..b.len()]),
+    })
+}
+
+/// Whether `--redact` hides or may hide this pair. Searching for it would confirm a guess.
+pub fn attr_is_redacted(a: Attr) -> bool {
+    if is_sensitive_key(a.key) || is_topology_key(a.key) { return true }
+    let shown = "{\"${json_escape(a.key)}\":\"${json_escape(a.value)}\"}"
+    redact_json_object(shown) != shown
+}
+
+/// Start and end of a span as safe numbers: never negative, so that `end - start` cannot overflow.
+pub fn span_times(start_ns: i64, end_ns: i64) -> (i64, i64) {
+    let s = if start_ns > 0i64 { start_ns } else { 0i64 }
+    (s, if end_ns > s { end_ns } else { s })
+}
+
+/// Collects span links as the JSON array kept in `spans.links_json`.
+pub struct LinkList {
+    priv out: std.bytes.Bytes
+    priv count: u64
+}
+
+pub fn LinkList.new() -> LinkList { LinkList { out: std.bytes.Bytes.new(), count: 0u64 } }
+
+pub fn LinkList.add(mut l: LinkList, trace_id: str, span_id: str, attrs_json: str) {
+    if trace_id.is_empty() || l.count >= MAX_LINKS { return }
+    if l.count > 0u64 { l.out.push_byte(44u8) }
+    l.count = l.count + 1u64
+    l.out.push_str("{\"trace_id\":\"${json_escape(trace_id)}\",\"span_id\":\"${json_escape(span_id)}\",\"attributes\":")
+    l.out.push_str(attrs_json)
+    l.out.push_byte(125u8)
+}
+
+pub fn LinkList.json(l: LinkList) -> str {
+    if l.count == 0u64 { return "[]" }
+    "[${std.text.from_utf8_lossy(l.out.view_of())}]"
+}
+
+/// Parses the OTLP/JSON `links` array of a span.
+priv fn parse_links(mut cur: std.json.Cursor) -> str {
+    let list = LinkList.new()
+    let _ok = try {
+        if !(cur.kind()? is .Array) { return "[]" }
+        while cur.next_elem()? is .Some(el) {
+            let c = el
+            if !(c.kind()? is .Object) { continue }
+            let tid = ""
+            let sid = ""
+            let attrs = "{}"
+            while c.next_field()? is .Some(f) {
+                let fk = std.text.from_utf8_lossy(f.key_raw)
+                let fv = f.value
+                if fk == "traceId" && (fv.kind()? is .Str) {
+                    tid = fv.as_str()?
+                } else if fk == "spanId" && (fv.kind()? is .Str) {
+                    sid = fv.as_str()?
+                } else if fk == "attributes" {
+                    let (_s, aj) = parse_otlp_attrs(mut fv)
+                    attrs = aj
+                }
+            }
+            list.add(tid, sid, attrs)
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    list.json()
+}
+
+/// Redacts the attributes of each stored link; the ids stay, as they do for spans.
+pub fn redact_links_json(links_json: str) -> str {
+    let list = LinkList.new()
+    let _ok = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(links_json))
+        while c.next_elem()? is .Some(el) {
+            let attrs = std.text.from_utf8_lossy(el.field("attributes")?.raw()?)
+            list.add(el.field("trace_id")?.as_str()?, el.field("span_id")?.as_str()?, redact_json_object(attrs))
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    list.json()
+}
+
+test "attribute hashes agree between ingest JSON, stored JSON and a search" {
+    let got: Vec<i64> = []
+    attr_hashes("{\"app.org.id\":\"org-7\",\"n\":200,\"ok\":true,\"q\\\"k\":\"a=b\\n\"}", mut got)
+    assert got.len() == 4u64
+    assert got[0] == term_hash(.Attribute, "app.org.id", "org-7")
+    assert got[1] == term_hash(.Attribute, "n", "200")
+    assert got[2] == term_hash(.Attribute, "ok", "true")
+    assert got[3] == term_hash(.Attribute, "q\"k", "a=b\n")
+    assert term_hash(.Attribute, "a", "b=c") != term_hash(.Attribute, "a=b", "c")
+    assert term_hash(.Service, "", "x") != term_hash(.Attribute, "", "x")
+    let bad: Vec<i64> = []
+    attr_hashes("{\"a\":\"1\",", mut bad)
+    attr_hashes("[1,2]", mut bad)
+    attr_hashes("", mut bad)
+    assert bad.len() == 1u64
+}
+
+test "Attr.parse splits at the first equals sign" {
+    let .Some(a) = Attr.parse("k=v=w") else { assert false; return }
+    assert a.key == "k" && a.value == "v=w"
+    let .Some(e) = Attr.parse("k=") else { assert false; return }
+    assert e.value.is_empty()
+    assert Attr.parse("=v").is_none()
+    assert Attr.parse("novalue").is_none()
+    assert Attr.parse("").is_none()
+}
+
+test "a redacted attribute cannot be searched for" {
+    let hidden: Vec<str> = [
+        "authorization=Bearer abc", "db.password=", "server.port=8381", "backend=orders",
+        "peer=10.0.0.4", "url.path=/a?key=1", "file=/home/me/x",
+    ]
+    for h in hidden {
+        let .Some(a) = Attr.parse(h) else { assert false; return }
+        assert attr_is_redacted(a)
+    }
+    let shown: Vec<str> = ["app.org.id=org-7", "http.response.status_code=200", "url.path=/a", "note=say \"hi\""]
+    for s in shown {
+        let .Some(a) = Attr.parse(s) else { assert false; return }
+        assert !attr_is_redacted(a)
+    }
+}
+
+test "JSON spans keep links and resource attributes, and hostile times do not trap" {
+    let payload = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"aa\",\"spanId\":\"bb\",\"startTimeUnixNano\":\"-9223372036854775808\",\"endTimeUnixNano\":\"9223372036854775807\",\"links\":[{\"traceId\":\"cc\",\"spanId\":\"dd\",\"attributes\":[{\"key\":\"token\",\"value\":{\"stringValue\":\"s3\"}}]},{\"spanId\":\"no-trace\"},7,{\"traceId\":5}]}]}],\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"web\"}},{\"key\":\"deployment.environment.name\",\"value\":{\"stringValue\":\"dev\"}}]}}]}"
+    let spans = parse_otlp_traces(std.bytes.of_str(payload))
+    assert spans.len() == 1u64
+    assert spans[0].service == "web"
+    assert spans[0].resource_json == "{\"service.name\":\"web\",\"deployment.environment.name\":\"dev\"}"
+    assert spans[0].links_json == "[{\"trace_id\":\"cc\",\"span_id\":\"dd\",\"attributes\":{\"token\":\"s3\"}}]"
+    assert redact_links_json(spans[0].links_json) == "[{\"trace_id\":\"cc\",\"span_id\":\"dd\",\"attributes\":{\"token\":\"[redacted]\"}}]"
+    assert redact_links_json("not json") == "[]"
+    assert spans[0].start_ns == 0i64 && spans[0].duration_us == 9223372036854775i64
+}

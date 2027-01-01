@@ -1,0 +1,497 @@
+/// The trace list, attribute search and pruning.
+///
+/// `traces` holds one summary row per trace, in order of arrival. `trace_attrs` holds, for
+/// each trace, the 64-bit hash (`otlp.term_hash`) of every `key=value` its spans or their
+/// resources carry, plus its services and whether it has an error. Its key starts with a
+/// segment number (`trace / TRACES_PER_SEG`): new rows then land in a small, cached part of
+/// the tree however large the table is, and old rows leave as one range.
+namespace bhstore
+
+priv const INDEX_VERSION: i64 = 1
+priv const TRACES_PER_SEG: i64 = 2048
+/// Spans that one prune call may delete, so that ingest never waits long. Index rows are
+/// smaller: four times as many.
+priv const PRUNE_SLICE: i64 = 2_000
+priv const MAX_MS: i64 = 9_000_000_000_000
+
+pub struct TraceQuery {
+    pub service: str = ""
+    pub attrs: Vec<otlp.Attr> = []
+    pub errors_only: bool = false
+    /// Unix milliseconds the trace starts in, both inclusive.
+    pub since_ms: i64 = 0
+    pub until_ms: i64 = MAX_MS
+    pub limit: u64 = 50
+}
+
+priv struct TraceRow {
+    id: i64
+    is_new: bool
+    trace_id: str
+    start_ns: i64
+    end_ns: i64
+    spans: i64
+    errors: i64
+    status: i64
+    has_root: bool
+    service: str
+    name: str
+}
+
+/// Creates the tables and fills them from spans that an older version stored.
+priv fn ensure_trace_index(mut db: bsqlite.Database, key: std.crypto.SipKey) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let v = db.query("PRAGMA user_version")?
+    let version = if v.rows.is_empty() { 0i64 } else { val_i64(v.rows[0].vals[0]) }
+    if version >= INDEX_VERSION { return }
+
+    let cols = db.query("PRAGMA table_info(spans)")?
+    let has_links = false
+    for i in 0u64..cols.rows.len() {
+        if val_str(cols.rows[i].vals[1]) == "links_json" { has_links = true }
+    }
+    let _ = db.exec("BEGIN")?
+    if !has_links {
+        let _ = db.exec("ALTER TABLE spans ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'")?
+        let _ = db.exec("ALTER TABLE spans ADD COLUMN resource INTEGER NOT NULL DEFAULT 0")?
+    }
+    // An interrupted fill starts over.
+    let _ = db.exec("DROP TABLE IF EXISTS traces; DROP TABLE IF EXISTS trace_attrs; DROP TABLE IF EXISTS trace_segs")?
+    let _ = db.exec("CREATE TABLE traces (id INTEGER PRIMARY KEY, trace_id TEXT NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, spans INTEGER NOT NULL, errors INTEGER NOT NULL, status INTEGER NOT NULL, has_root INTEGER NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL)")?
+    let _ = db.exec("CREATE UNIQUE INDEX idx_traces_trace ON traces (trace_id)")?
+    let _ = db.exec("CREATE INDEX idx_traces_start ON traces (start_ns DESC)")?
+    let _ = db.exec("CREATE TABLE trace_attrs (seg INTEGER NOT NULL, hash INTEGER NOT NULL, trace INTEGER NOT NULL, PRIMARY KEY (seg, hash, trace)) WITHOUT ROWID")?
+    // The start times in each segment, so that a time range skips the others.
+    let _ = db.exec("CREATE TABLE trace_segs (seg INTEGER PRIMARY KEY, min_ns INTEGER NOT NULL, max_ns INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS resources (id INTEGER PRIMARY KEY, attrs_json TEXT NOT NULL, last_trace INTEGER NOT NULL)")?
+    let _ = db.exec("COMMIT")?
+
+    let after = 0i64
+    let next_trace = 1i64
+    while true {
+        let p: Vec<bsqlite.OwnedVal> = [.Int(after)]
+        let rs = db.query_params(
+            "SELECT id, trace_id, parent_span_id, service, name, start_ns, end_ns, status_code, attrs_json, ts_ms FROM spans WHERE id > ?1 ORDER BY id LIMIT 2000",
+            p.view_of(),
+        )?
+        if rs.rows.is_empty() { break }
+        let spans: Vec<otlp.Span> = Vec.with_capacity(rs.rows.len())
+        for i in 0u64..rs.rows.len() {
+            let r = rs.rows[i].vals.view_of()
+            after = val_i64(r[0])
+            let start_ns = val_i64(r[5])
+            spans.push(otlp.Span {
+                trace_id: val_str(r[1]),
+                span_id: "",
+                parent_span_id: val_str(r[2]),
+                service: val_str(r[3]),
+                name: val_str(r[4]),
+                kind: 0i64,
+                start_ns: if start_ns > 0i64 { start_ns } else { ms_to_ns(val_i64(r[9])) },
+                end_ns: val_i64(r[6]),
+                duration_us: 0i64,
+                status_code: val_i64(r[7]),
+                status_msg: "",
+                attrs_json: val_str(r[8]),
+            })
+        }
+        let _ = db.exec("BEGIN")?
+        index_spans(mut db, key, spans.view_of(), mut next_trace, 0i64)?
+        let _ = db.exec("COMMIT")?
+    }
+    let _ = db.exec("PRAGMA user_version = 1")?
+}
+
+/// The first unused trace number. Rows of `trace_attrs` can outlive their trace, so a number is never reused.
+priv fn first_free_trace(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT (SELECT COALESCE(MAX(id), 0) + 1 FROM traces), (SELECT COALESCE(MAX(seg) + 1, 0) FROM trace_segs)")?
+    if rs.rows.is_empty() { return 1i64 }
+    std.num.max(val_i64(rs.rows[0].vals[0]), val_i64(rs.rows[0].vals[1]) * TRACES_PER_SEG)
+}
+
+priv fn ms_to_ns(ms: i64) -> i64 { std.num.clamp(ms, 0i64, MAX_MS) * 1_000_000i64 }
+
+/// Runs one prepared statement for each row of parameters. Returns how many succeeded.
+priv fn run_rows(mut db: bsqlite.Database, sql: str, rows: [Vec<bsqlite.OwnedVal>]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rows.is_empty() { return 0u64 }
+    let st = db.prepare(sql)?
+    let done = 0u64
+    for r in 0u64..rows.len() {
+        // A row the database refuses is left out, not the whole request.
+        let put: Result<bool, bsqlite.Error> = try { bind_all(mut st, rows[r].view_of())?; while st.step(mut db)? is .Row {}; .Ok(true) } catch { e => .Err(e) }
+        if put is .Ok(_) { done = done + 1u64 }
+        let _again: Result<bool, bsqlite.Error> = try { st.reset(mut db)?; .Ok(true) } catch { e => .Err(e) }
+    }
+    finish(move st, mut db)?
+    done
+}
+
+priv fn bind_all(mut st: bsqlite.Statement, params: [bsqlite.OwnedVal]) fails { bsqlite.Error } {
+    for i in 0u64..params.len() { st.bind((i + 1u64).to_u32(), params[i])? }
+}
+
+priv fn finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => {}
+        .Failed(e) => fail e
+        .WrongOwner(other) => bsqlite.internal.release_statement(move other)
+    }
+}
+
+priv fn int_cell(st: bsqlite.Statement, col: u32) -> i64 fails { bsqlite.Error } {
+    match st.column(col)? { .Int(n) => n, _ => 0i64 }
+}
+
+priv fn text_cell(st: bsqlite.Statement, col: u32) -> str fails { bsqlite.Error } {
+    match st.column(col)? { .Text(b) => std.text.from_utf8_lossy(b), _ => "" }
+}
+
+/// Updates the trace list and the search index for spans of one transaction.
+/// `next_trace` is the first unused trace number and moves past the ones taken here.
+priv fn index_spans(mut db: bsqlite.Database, key: std.crypto.SipKey, spans: [otlp.Span], mut next_trace: i64, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: Vec<TraceRow> = []
+    let of_trace: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    let hashes: Vec<Vec<i64>> = []
+    let res_json = ""
+    let res_hashes: Vec<i64> = []
+
+    let find = db.prepare("SELECT id, start_ns, end_ns, spans, errors, status, has_root, service, name FROM traces WHERE trace_id = ?1")?
+    let found = try {
+        for i in 0u64..spans.len() {
+            let sp = spans[i]
+            let start = if sp.start_ns > 0i64 { sp.start_ns } else { ms_to_ns(now_ms) }
+            let end = std.num.max(sp.end_ns, start)
+            let at = match of_trace.get_cloned(sp.trace_id) {
+                .Some(ix) => ix
+                .None => {
+                    find.bind(1u32, txt(sp.trace_id))?
+                    let row = if find.step(mut db)? is .Row {
+                        TraceRow {
+                            id: int_cell(find, 0u32)?, is_new: false, trace_id: sp.trace_id.clone(),
+                            start_ns: int_cell(find, 1u32)?, end_ns: int_cell(find, 2u32)?,
+                            spans: int_cell(find, 3u32)?, errors: int_cell(find, 4u32)?, status: int_cell(find, 5u32)?,
+                            has_root: int_cell(find, 6u32)? != 0i64,
+                            service: text_cell(find, 7u32)?, name: text_cell(find, 8u32)?,
+                        }
+                    } else {
+                        let id = next_trace
+                        next_trace = next_trace + 1i64
+                        TraceRow {
+                            id, is_new: true, trace_id: sp.trace_id.clone(), start_ns: start, end_ns: end,
+                            spans: 0i64, errors: 0i64, status: 0i64, has_root: false,
+                            service: sp.service.clone(), name: sp.name.clone(),
+                        }
+                    }
+                    find.reset(mut db)?
+                    of_trace.insert(sp.trace_id.clone(), rows.len())
+                    rows.push(move row)
+                    hashes.push([])
+                    rows.len() - 1u64
+                }
+            }
+            // The trace is named after its root span, or its earliest one until the root arrives.
+            let is_root = sp.parent_span_id.is_empty()
+            if !rows[at].has_root && (is_root || start < rows[at].start_ns) {
+                rows[at].service = sp.service.clone()
+                rows[at].name = sp.name.clone()
+                rows[at].has_root = is_root
+            }
+            rows[at].start_ns = std.num.min(rows[at].start_ns, start)
+            rows[at].end_ns = std.num.max(rows[at].end_ns, end)
+            rows[at].spans = rows[at].spans + 1i64
+            rows[at].status = std.num.max(rows[at].status, std.num.clamp(sp.status_code, 0i64, 2i64))
+            if sp.status_code == 2i64 {
+                rows[at].errors = rows[at].errors + 1i64
+                hashes[at].push(otlp.term_hash(.Error, "", ""))
+            }
+            hashes[at].push(otlp.term_hash(.Service, "", sp.service))
+            otlp.attr_hashes(sp.attrs_json, mut hashes[at])
+            if sp.resource_json != res_json {
+                res_json = sp.resource_json.clone()
+                res_hashes.clear()
+                otlp.attr_hashes(res_json, mut res_hashes)
+            }
+            for h in res_hashes { hashes[at].push(h) }
+        }
+        true
+    }
+    finish(move find, mut db)?
+    if found is .Err(e) { fail e }
+
+    let adds: Vec<Vec<bsqlite.OwnedVal>> = []
+    let edits: Vec<Vec<bsqlite.OwnedVal>> = []
+    let segs: Vec<Vec<bsqlite.OwnedVal>> = []
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let p: Vec<bsqlite.OwnedVal> = [
+            .Int(r.id), .Int(r.start_ns), .Int(r.end_ns), .Int(r.spans), .Int(r.errors), .Int(r.status),
+            .Int(if r.has_root { 1i64 } else { 0i64 }), txt(r.service), txt(r.name),
+        ]
+        if r.is_new {
+            p.push(txt(r.trace_id))
+            adds.push(move p)
+        } else {
+            edits.push(move p)
+        }
+        segs.push([.Int(r.id / TRACES_PER_SEG), .Int(r.start_ns)])
+    }
+    let _ = run_rows(mut db, "INSERT INTO traces (id, start_ns, end_ns, spans, errors, status, has_root, service, name, trace_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", adds.view_of())?
+    let _ = run_rows(mut db, "UPDATE traces SET start_ns = ?2, end_ns = ?3, spans = ?4, errors = ?5, status = ?6, has_root = ?7, service = ?8, name = ?9 WHERE id = ?1", edits.view_of())?
+    let _ = run_rows(mut db, "INSERT INTO trace_segs (seg, min_ns, max_ns) VALUES (?1, ?2, ?2) ON CONFLICT (seg) DO UPDATE SET min_ns = MIN(min_ns, excluded.min_ns), max_ns = MAX(max_ns, excluded.max_ns)", segs.view_of())?
+
+    // In key order, each once: neighbours share a page.
+    let keys: Vec<(i64, i64, i64)> = []
+    for i in 0u64..rows.len() {
+        hashes[i].sort_unstable()
+        let id = rows[i].id
+        for j in 0u64..hashes[i].len() {
+            if j == 0u64 || hashes[i][j] != hashes[i][j - 1u64] {
+                keys.push((id / TRACES_PER_SEG, hashes[i][j], id))
+            }
+        }
+    }
+    keys.sort_unstable()
+    let st = db.prepare("INSERT OR IGNORE INTO trace_attrs (seg, hash, trace) VALUES (?1, ?2, ?3)")?
+    let put = try {
+        for i in 0u64..keys.len() {
+            st.bind(1u32, .Int(keys[i].0))?
+            st.bind(2u32, .Int(keys[i].1))?
+            st.bind(3u32, .Int(keys[i].2))?
+            while st.step(mut db)? is .Row {}
+            st.reset(mut db)?
+        }
+        true
+    }
+    finish(move st, mut db)?
+    if put is .Err(e) { fail e }
+}
+
+/// Segments whose traces may start in the range, newest first.
+priv fn segments_in(mut db: bsqlite.Database, since_ns: i64, until_ns: i64) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(since_ns), .Int(until_ns)]
+    let rs = db.query_params("SELECT seg FROM trace_segs WHERE max_ns >= ?1 AND min_ns <= ?2 ORDER BY seg DESC", p.view_of())?
+    let out: Vec<i64> = []
+    for i in 0u64..rs.rows.len() { out.push(val_i64(rs.rows[i].vals[0])) }
+    out
+}
+
+/// Traces of one segment that carry `hash`, newest first.
+priv fn traces_with(mut db: bsqlite.Database, mut st: bsqlite.Statement, seg: i64, hash: i64, mut out: Vec<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    out.clear()
+    st.bind(1u32, .Int(seg))?
+    st.bind(2u32, .Int(hash))?
+    while st.step(mut db)? is .Row { out.push(int_cell(st, 0u32)?) }
+    st.reset(mut db)?
+}
+
+/// Keeps what is in both lists; both run from high to low.
+priv fn intersect(mut a: Vec<i64>, b: [i64]) {
+    let n = 0u64
+    let j = 0u64
+    for i in 0u64..a.len() {
+        while j < b.len() && b[j] > a[i] { j = j + 1u64 }
+        if j < b.len() && b[j] == a[i] {
+            a[n] = a[i]
+            n = n + 1u64
+        }
+    }
+    a.truncate(n)
+}
+
+priv const TRACE_COLS: str = "trace_id, service, name, spans, errors, status, start_ns, end_ns"
+
+/// Trace numbers that carry all of `terms` and start in the range, newest first.
+priv fn search_traces(mut db: bsqlite.Database, terms: [i64], since_ns: i64, until_ns: i64, limit: u64) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Vec<Vec<bsqlite.OwnedVal>> = []
+    let segs = segments_in(mut db, since_ns, until_ns)?
+    let list = db.prepare("SELECT trace FROM trace_attrs WHERE seg = ?1 AND hash = ?2 ORDER BY trace DESC")?
+    let load_res = try db.prepare("SELECT ${TRACE_COLS} FROM traces WHERE id = ?1")
+    let load = match move load_res {
+        .Ok(s) => move s
+        .Err(e) => { finish(move list, mut db)?; fail e }
+    }
+    let ran = try {
+        let hits: Vec<i64> = []
+        let more: Vec<i64> = []
+        for seg in segs {
+            if found.len() >= limit { break }
+            traces_with(mut db, mut list, seg, terms[0], mut hits)?
+            for t in 1u64..terms.len() {
+                if hits.is_empty() { break }
+                traces_with(mut db, mut list, seg, terms[t], mut more)?
+                intersect(mut hits, more.view_of())
+            }
+            for id in hits {
+                if found.len() >= limit { break }
+                load.bind(1u32, .Int(id))?
+                // A pruned trace may still have index rows.
+                if load.step(mut db)? is .Row {
+                    let start = int_cell(load, 6u32)?
+                    if start >= since_ns && start <= until_ns {
+                        let row: Vec<bsqlite.OwnedVal> = []
+                        for c in 0u32..8u32 { row.push(load.column(c)?.to_owned()) }
+                        found.push(move row)
+                    }
+                }
+                load.reset(mut db)?
+            }
+        }
+        true
+    }
+    let end_list = try finish(move list, mut db)
+    let end_load = try finish(move load, mut db)
+    if ran is .Err(e) { fail e }
+    if end_list is .Err(e) { fail e }
+    if end_load is .Err(e) { fail e }
+    found.sort_by { a, b => val_i64(b[6]).cmp(val_i64(a[6])) }
+    found
+}
+
+/// Returns matching traces as JSON, newest first. A trace matches when, for each condition,
+/// at least one of its spans (or that span's resource) meets it, and it starts in the time range.
+pub fn Store.query_traces_json(mut s: Store, q: TraceQuery) -> str needs { std.sys.Fs } {
+    let lim = if q.limit == 0u64 || q.limit > 200u64 { 50u64 } else { q.limit }
+    let since_ns = ms_to_ns(q.since_ms)
+    let until_ns = ms_to_ns(q.until_ms) + 999_999i64
+    // The rarest kinds first: an empty list ends the work on a segment.
+    let terms: Vec<i64> = []
+    if q.errors_only { terms.push(otlp.term_hash(.Error, "", "")) }
+    for a in q.attrs { terms.push(otlp.term_hash(.Attribute, a.key, a.value)) }
+    if !q.service.is_empty() { terms.push(otlp.term_hash(.Service, "", q.service)) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"traces\":[")
+    let _res: Result<bool, bsqlite.Error> = try {
+        let rows: Vec<Vec<bsqlite.OwnedVal>> = if terms.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [.Int(since_ns), .Int(until_ns), .Int(lim.to_i64())]
+            let rs = s.db.query_params("SELECT ${TRACE_COLS} FROM traces WHERE start_ns >= ?1 AND start_ns <= ?2 ORDER BY start_ns DESC LIMIT ?3", p.view_of())?
+            let all: Vec<Vec<bsqlite.OwnedVal>> = []
+            for i in 0u64..rs.rows.len() { all.push(rs.rows[i].vals.clone()) }
+            all
+        } else {
+            search_traces(mut s.db, terms.view_of(), since_ns, until_ns, lim)?
+        }
+        for i in 0u64..rows.len() {
+            let r = rows[i].view_of()
+            if i > 0u64 { out.push_byte(44u8) }
+            let start = val_i64(r[6])
+            out.push_str("{\"trace_id\":\"")
+            out.push_str(otlp.json_escape(val_str(r[0])))
+            out.push_str("\",\"service\":\"")
+            out.push_str(otlp.json_escape(val_str(r[1])))
+            out.push_str("\",\"name\":\"")
+            out.push_str(otlp.json_escape(val_str(r[2])))
+            out.push_str("\",\"spans\":${val_i64(r[3])},\"errors\":${val_i64(r[4])},\"duration_us\":${(val_i64(r[7]) - start) / 1000i64},\"status_code\":${val_i64(r[5])},\"ts_ms\":${start / 1_000_000i64}}")
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether the span table is 5% over its cap, which is worth an early prune.
+pub fn Store.is_over(s: Store, max_rows: u64) -> bool {
+    max_rows > 0u64 && s.span_rows > max_rows.to_i64() + max_rows.to_i64() / 20i64
+}
+
+/// Deletes up to `slice` spans: whole traces that started before `cutoff_ns`, then the oldest
+/// arrivals above `max_rows`. Returns whether more is due.
+priv fn prune_traces(mut s: Store, cutoff_ns: i64, max_rows: i64, slice: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let gone = 0i64
+    let old_done = cutoff_ns <= 0i64
+    while gone < slice {
+        let over = max_rows > 0i64 && s.span_rows > max_rows
+        if old_done && !over { break }
+        let p: Vec<bsqlite.OwnedVal> = if old_done { [] } else { [.Int(cutoff_ns)] }
+        let rs = s.db.query_params(if old_done {
+            "SELECT id, trace_id, spans FROM traces ORDER BY id LIMIT 200"
+        } else {
+            "SELECT id, trace_id, spans FROM traces WHERE start_ns < ?1 LIMIT 200"
+        }, p.view_of())?
+        if rs.rows.is_empty() {
+            if old_done { break }
+            old_done = true
+            continue
+        }
+        let ids: Vec<Vec<bsqlite.OwnedVal>> = []
+        let names: Vec<Vec<bsqlite.OwnedVal>> = []
+        let left = s.span_rows
+        for i in 0u64..rs.rows.len() {
+            if gone >= slice || (old_done && left <= max_rows) { break }
+            let r = rs.rows[i].vals.view_of()
+            ids.push([.Int(val_i64(r[0]))])
+            names.push([txt(val_str(r[1]))])
+            left = left - val_i64(r[2])
+            gone = gone + std.num.max(val_i64(r[2]), 1i64)
+        }
+        let before = s.db.total_changes()
+        let _ = run_rows(mut s.db, "DELETE FROM spans WHERE trace_id = ?1", names.view_of())?
+        s.span_rows = s.span_rows - (s.db.total_changes() - before)
+        let _ = run_rows(mut s.db, "DELETE FROM traces WHERE id = ?1", ids.view_of())?
+    }
+    gone >= slice
+}
+
+/// Deletes up to one slice of index rows whose whole segment has no trace left. Returns whether more is due.
+priv fn prune_index(mut s: Store, slice: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let open_seg = s.next_trace / TRACES_PER_SEG
+    let segs = s.db.query("SELECT seg FROM trace_segs ORDER BY seg")?
+    for i in 0u64..segs.rows.len() {
+        let seg = val_i64(segs.rows[i].vals[0])
+        if seg >= open_seg { break }
+        let range: Vec<bsqlite.OwnedVal> = [.Int(seg * TRACES_PER_SEG), .Int((seg + 1i64) * TRACES_PER_SEG)]
+        if !s.db.query_params("SELECT id FROM traces WHERE id >= ?1 AND id < ?2 LIMIT 1", range.view_of())?.rows.is_empty() { continue }
+        let p: Vec<bsqlite.OwnedVal> = [.Int(seg), .Int(slice)]
+        let mark = s.db.query_params("SELECT hash FROM trace_attrs WHERE seg = ?1 ORDER BY hash LIMIT 1 OFFSET ?2", p.view_of())?
+        if !mark.rows.is_empty() {
+            let upto: Vec<bsqlite.OwnedVal> = [.Int(seg), .Int(val_i64(mark.rows[0].vals[0]))]
+            let _ = s.db.exec_params("DELETE FROM trace_attrs WHERE seg = ?1 AND hash <= ?2", upto.view_of())?
+            return true
+        }
+        let only: Vec<bsqlite.OwnedVal> = [.Int(seg)]
+        let _ = s.db.exec_params("DELETE FROM trace_attrs WHERE seg = ?1", only.view_of())?
+        let _ = s.db.exec_params("DELETE FROM trace_segs WHERE seg = ?1", only.view_of())?
+        return true
+    }
+    let _ = s.db.exec("DELETE FROM resources WHERE last_trace < (SELECT COALESCE(MIN(id), 0) FROM traces)")?
+    false
+}
+
+/// Removes data older than `retention_hours` and keeps at most `max_rows` spans, metric samples
+/// and logs each. One call does a bounded amount of work and returns whether to call again soon.
+pub fn Store.prune(mut s: Store, now_ms: i64, retention_hours: u64, max_rows: u64) -> bool needs { std.sys.Fs } {
+    let hours = std.num.min(retention_hours, 1_000_000u64).to_i64()
+    let cutoff_ms = now_ms - hours * 3_600_000i64
+    let cap = std.num.min(max_rows, 1_000_000_000_000u64).to_i64()
+    let p_cut: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
+    let _d2 = exec_params_ok(mut s.db, "DELETE FROM metrics WHERE ts_ms < ?1", p_cut.view_of())
+    let _d3 = exec_params_ok(mut s.db, "DELETE FROM logs WHERE ts_ms < ?1", p_cut.view_of())
+    if cap > 0i64 {
+        let p_cap: Vec<bsqlite.OwnedVal> = [.Int(cap)]
+        let _c2 = exec_params_ok(mut s.db, "DELETE FROM metrics WHERE id <= (SELECT MAX(id) FROM metrics) - ?1", p_cap.view_of())
+        let _c3 = exec_params_ok(mut s.db, "DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - ?1", p_cap.view_of())
+    }
+    s.prunes_total = s.prunes_total + 1u64
+    s.prune_slice(ms_to_ns(cutoff_ms), cap, PRUNE_SLICE)
+}
+
+fn Store.prune_slice(mut s: Store, cutoff_ns: i64, cap: i64, slice: i64) -> bool needs { std.sys.Fs } {
+    let _b = exec_ok(mut s.db, "BEGIN")
+    let more: Result<bool, bsqlite.Error> = try {
+        let spans_due = prune_traces(mut s, cutoff_ns, cap, slice)?
+        let index_due = prune_index(mut s, slice * 4i64)?
+        .Ok(spans_due || index_due)
+    } catch { e => .Err(e) }
+    if more is .Ok(_) && exec_ok(mut s.db, "COMMIT") { return more is .Ok(true) }
+    let _r = exec_ok(mut s.db, "ROLLBACK")
+    s.recount()
+    false
+}
+
+/// Reads the counters that are kept in memory back from the tables.
+fn Store.recount(mut s: Store) needs { std.sys.Fs } {
+    let _ok: Result<bool, bsqlite.Error> = try {
+        let rs = s.db.query("SELECT COUNT(*) FROM spans")?
+        if !rs.rows.is_empty() { s.span_rows = val_i64(rs.rows[0].vals[0]) }
+        .Ok(true)
+    } catch { e => .Err(e) }
+}

@@ -143,7 +143,7 @@ pub fn redact_json_object(raw_json: str) -> str {
         let oc = std.json.Cursor.new(std.bytes.of_str(trimmed))
         if !(oc.kind()? is .Object) { return "{}" }
         while oc.next_field()? is .Some(f) {
-            let k = std.text.from_utf8_lossy(f.key_raw)
+            let k = decode_json_key(f.key_raw)
             let vk = f.value.kind()?
             if emitted > 0u64 { out.push_byte(44u8) }
             out.push_byte(34u8)

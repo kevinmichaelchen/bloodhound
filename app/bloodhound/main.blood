@@ -32,6 +32,35 @@ priv fn split_csv(s: str) -> Vec<str> {
     out
 }
 
+priv fn url_encode(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// Unix milliseconds for an age (`90s`, `15m`, `6h`, `2d`) or for Unix milliseconds themselves.
+priv fn parse_when(s: str, now_ms: i64) -> Option<i64> {
+    let unit = if s.ends_with("s") { 1_000i64 } else if s.ends_with("m") { 60_000i64 } else if s.ends_with("h") { 3_600_000i64 } else if s.ends_with("d") { 86_400_000i64 } else { 0i64 }
+    let digits = if unit > 0i64 { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
+    let n = try { std.num.parse_i64(digits)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n < 0i64 || n > 9_000_000_000_000i64 { return .None }
+    if unit == 0i64 { return .Some(n) }
+    if n > now_ms / unit { return .Some(0i64) }
+    .Some(now_ms - n * unit)
+}
+
+test "parse_when reads ages and Unix milliseconds" {
+    let now = 1_700_000_000_000i64
+    assert parse_when("15m", now) == .Some(now - 900_000i64)
+    assert parse_when("2d", now) == .Some(now - 172_800_000i64)
+    assert parse_when("1700000000123", now) == .Some(1_700_000_000_123i64)
+    assert parse_when("9000000000000d", now) == .Some(0i64)
+    for bad in ["", "m", "-5m", "soon", "99999999999999999999"] { assert parse_when(bad, now).is_none() }
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("bloodhound ${otlp.BLOODHOUND_VERSION} — Pure-Blood Observability, Tracing, Metrics & Alerting")
     out_ln("Usage:")
@@ -42,16 +71,19 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("                     [--peer-ca ca.pem --peer-cert node.pem --peer-key node.key [--peer-sni host]]")
     out_ln("                     [--federation-peers h1:p1,h2:p2] [--b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots]")
     out_ln("                     [--b4-access-key AK --b4-secret-key SK --snapshot-interval-sec 300]")
-    out_ln("                     [--retention-hours 24] [--max-rows 50000] [--webhook-url http://...]")
+    out_ln("                     [--retention-hours 24] [--max-rows 1000000] [--webhook-url http://...]")
     out_ln("  bloodhound restore [--config bloodhound.toml] --b4 http://127.0.0.1:9000 --b4-bucket bh-snapshots")
     out_ln("                     [--b4-access-key AK --b4-secret-key SK] [--key snap.sqlite] [--data ./bloodhound_data]")
-    out_ln("  bloodhound query   <overview|endpoints|traces|metrics|logs|monitors|alerts|federation> [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound query   <overview|endpoints|traces|metrics|logs|monitors|alerts|federation|health> [--target 127.0.0.1:4318]")
+    out_ln("  bloodhound query   traces [--attr KEY=VALUE]... [--service NAME] [--errors] [--since 15m] [--until 5m] [--limit 50]")
+    out_ln("                     (--attr repeats, all must match; --since and --until take an age like 90s, 15m, 6h, 2d, or Unix ms)")
+    out_ln("  bloodhound query   trace <TRACE_ID>")
     out_ln("  bloodhound --top   [--target 127.0.0.1:4318]")
     out_ln("  bloodhound --version")
 }
 
 pub fn main() -> u8 needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots
 } {
     provide {
         tls.awslc.Sys,
@@ -68,7 +100,7 @@ pub fn main() -> u8 needs {
 }
 
 priv fn run_main(args: Vec<str>) -> u8 needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
     tls.Tls, crypto.Crypto, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -103,18 +135,45 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         let kind = if args.len() >= 2u64 { args[1].clone() } else { "overview" }
         let target = "127.0.0.1:4318"
         let i = 2u64
+        let path = if kind == "health" { "/health" } else { "/api/${kind}" }
+        if kind == "trace" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("bloodhound query trace: missing trace id")
+                return 1u8
+            }
+            path = "/api/traces/${url_encode(args[2])}"
+            i = 3u64
+        }
+        let filters: Vec<str> = []
         while i < args.len() {
-            if (args[i] == "--target" || args[i] == "-t") && i + 1u64 < args.len() {
+            let a = args[i]
+            let has_value = i + 1u64 < args.len()
+            if (a == "--target" || a == "-t") && has_value {
                 target = args[i + 1u64].clone()
                 i = i + 2u64
-            } else {
+            } else if kind == "traces" && a == "--errors" {
+                filters.push("status=error")
                 i = i + 1u64
+            } else if kind == "traces" && (a == "--attr" || a == "--service" || a == "--limit") && has_value {
+                filters.push("${a[2u64..a.len()]}=${url_encode(args[i + 1u64])}")
+                i = i + 2u64
+            } else if kind == "traces" && (a == "--since" || a == "--until") && has_value {
+                let .Some(ms) = parse_when(args[i + 1u64], std.sys.Clock.wall().ns / 1_000_000i64) else {
+                    std.sys.Stdio.eprintln("bloodhound query: ${a} takes an age like 15m or Unix milliseconds")
+                    return 1u8
+                }
+                filters.push("${a[2u64..a.len()]}=${ms}")
+                i = i + 2u64
+            } else {
+                std.sys.Stdio.eprintln("bloodhound query ${kind}: unknown option or missing value: ${a}")
+                return 1u8
             }
         }
-        let path = "/api/${kind}"
+        if !filters.is_empty() { path = "${path}?${std.text.join(filters, "&")}" }
         let resp = bhserver.http_request("GET", "http://${target}${path}", "")
         if !resp.ok {
-            std.sys.Stdio.eprintln("bloodhound query failed: ${resp.error} (status=${resp.status})")
+            let why = if resp.error.is_empty() { resp.body.clone() } else { resp.error.clone() }
+            std.sys.Stdio.eprintln("bloodhound query failed: ${why} (status=${resp.status})")
             return 1u8
         }
         out_ln(resp.body)

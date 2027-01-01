@@ -38,6 +38,7 @@ priv struct ParsedReq {
     query: str
     auth: str
     content_type: str = ""
+    content_encoding: str = ""
     body: Vec<u8>
     close_after: bool = false
     is_ingest_listener: bool = false
@@ -170,16 +171,78 @@ priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
-priv fn query_param(qs: str, key: str) -> str {
-    if qs.is_empty() { return "" }
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}
+
+/// Resolves `%XX`, and `+` as a space in a query. A broken escape stays as it is.
+priv fn url_decode(s: str, plus_is_space: bool) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && b.len() - i > 2u64 {
+            if hex_digit(b[i + 1u64]) is .Some(hi) {
+                if hex_digit(b[i + 2u64]) is .Some(lo) {
+                    out.push_byte(hi * 16u8 + lo)
+                    i = i + 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(if plus_is_space && b[i] == 43u8 { 32u8 } else { b[i] })
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Every value of `key` in a query string.
+priv fn query_params(qs: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if qs.is_empty() { return out }
     let parts = qs.split("&")
     let prefix = "${key}="
     for i in 0u64..parts.len() {
         if parts[i].starts_with(prefix) {
-            return parts[i][prefix.len()..parts[i].len()].clone()
+            out.push(url_decode(parts[i][prefix.len()..parts[i].len()], true))
         }
     }
-    ""
+    out
+}
+
+priv fn query_param(qs: str, key: str) -> str {
+    let all = query_params(qs, key)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+priv const MAX_ATTR_FILTERS: u64 = 16
+
+/// Reads a trace search from the query string, or says what is wrong with it.
+/// With `redact`, a filter on a hidden value is refused: a match would confirm the guess.
+priv fn parse_trace_query(qs: str, redact: bool) -> Result<bhstore.TraceQuery, str> {
+    let q = bhstore.TraceQuery {}
+    q.service = query_param(qs, "service")
+    q.limit = parse_u64_default(query_param(qs, "limit"), 50u64)
+    let status = query_param(qs, "status")
+    if status == "error" { q.errors_only = true } else if !status.is_empty() { return .Err("status must be error") }
+    for key in ["since", "until"] {
+        let v = query_param(qs, key)
+        if v.is_empty() { continue }
+        let ms = parse_i64_default(v, -1i64)
+        if ms < 0i64 { return .Err("$key must be Unix milliseconds") }
+        if key == "since" { q.since_ms = ms } else { q.until_ms = ms }
+    }
+    let attrs = query_params(qs, "attr")
+    if attrs.len() > MAX_ATTR_FILTERS { return .Err("at most $MAX_ATTR_FILTERS attr filters") }
+    for a in attrs {
+        let .Some(attr) = otlp.Attr.parse(a) else { return .Err("attr must be key=value") }
+        if redact && otlp.attr_is_redacted(attr) { return .Err("this attribute is redacted and cannot be searched") }
+        q.attrs.push(attr)
+    }
+    .Ok(q)
 }
 
 priv fn parse_u64_default(s: str, def: u64) -> u64 {
@@ -252,6 +315,7 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
     let content_len = 0u64
     let auth = ""
     let content_type = ""
+    let content_encoding = ""
     let close_after = false
     for i in 1u64..lines.len() {
         let ln = lines[i]
@@ -268,6 +332,8 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
             auth = v
         } else if k == "content-type" {
             content_type = v
+        } else if k == "content-encoding" {
+            content_encoding = v
         } else if k == "connection" && ascii_lower(v).contains("close") {
             close_after = true
         }
@@ -283,7 +349,7 @@ priv fn parse_h1_request(buf: [u8]) -> Option<(ParsedReq, u64)> {
     } else {
         []
     }
-    .Some((ParsedReq { method, path, query, auth, content_type, body, close_after }, total))
+    .Some((ParsedReq { method, path, query, auth, content_type, content_encoding, body, close_after }, total))
 }
 
 priv fn strip_base_path(path: str, base_path: str) -> str {
@@ -392,7 +458,15 @@ priv fn handle_request(
         return HttpReply { status: "200 OK", content_type: "application/json", body }
     }
     if req.method == "GET" && route == "/metrics" {
-        let hdr_prom = store.export_service_hdr_prom(now_ms - 3_600_000i64)
+        let hdr_prom = match store.report("metrics", now_ms) {
+            .Some(body) => body
+            .None => {
+                let t0 = now_epoch_ms()
+                let body = store.export_service_hdr_prom(now_ms - 3_600_000i64)
+                store.keep_report("metrics", body, t0, now_epoch_ms())
+                body
+            }
+        }
         return HttpReply { status: "200 OK", content_type: "text/plain; version=0.0.4", body: build_prom_self_metrics(store.stats(), trackers, hdr_prom) }
     }
 
@@ -444,8 +518,19 @@ priv fn handle_request(
     if req.method == "POST" && (route == "/v1/traces" || route == "/v1/metrics" || route == "/v1/logs") {
         if check_write_auth(cfg, req.auth, req.is_ingest_listener) is .Some(err_rep) { return err_rep }
         let is_pb = ascii_lower(req.content_type).contains("protobuf")
+        let encoding = ascii_lower(req.content_encoding)
+        let unzipped: Vec<u8> = []
+        if encoding == "gzip" {
+            let .Some(plain) = otlp.gunzip(req.body.view_of()) else {
+                return HttpReply { status: "400 Bad Request", content_type: "application/json", body: "{\"error\":\"invalid or too large gzip body\"}" }
+            }
+            unzipped = plain
+        } else if !encoding.is_empty() && encoding != "identity" {
+            return HttpReply { status: "415 Unsupported Media Type", content_type: "application/json", body: "{\"error\":\"content-encoding must be gzip or identity\"}" }
+        }
+        let payload = if encoding == "gzip" { unzipped.view_of() } else { req.body.view_of() }
         if route == "/v1/traces" {
-            let spans = if is_pb { otlp.parse_otlp_traces_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_traces(req.body.view_of()) }
+            let spans = if is_pb { otlp.parse_otlp_traces_proto(payload, now_ms) } else { otlp.parse_otlp_traces(payload) }
             let n = store.insert_spans(spans.view_of(), now_ms)
             if is_pb {
                 return HttpReply { status: "200 OK", content_type: "application/x-protobuf", body: "", has_binary: true, body_bytes: [] }
@@ -453,14 +538,14 @@ priv fn handle_request(
             return HttpReply { status: "200 OK", content_type: "application/json", body: "{\"partialSuccess\":{},\"accepted_spans\":${n}}" }
         }
         if route == "/v1/metrics" {
-            let samples = if is_pb { otlp.parse_otlp_metrics_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_metrics(req.body.view_of(), now_ms) }
+            let samples = if is_pb { otlp.parse_otlp_metrics_proto(payload, now_ms) } else { otlp.parse_otlp_metrics(payload, now_ms) }
             let n = store.insert_metrics(samples.view_of())
             if is_pb {
                 return HttpReply { status: "200 OK", content_type: "application/x-protobuf", body: "", has_binary: true, body_bytes: [] }
             }
             return HttpReply { status: "200 OK", content_type: "application/json", body: "{\"partialSuccess\":{},\"accepted_metrics\":${n}}" }
         }
-        let logs = if is_pb { otlp.parse_otlp_logs_proto(req.body.view_of(), now_ms) } else { otlp.parse_otlp_logs(req.body.view_of(), now_ms) }
+        let logs = if is_pb { otlp.parse_otlp_logs_proto(payload, now_ms) } else { otlp.parse_otlp_logs(payload, now_ms) }
         let n = store.insert_logs(logs.view_of())
         if is_pb {
             return HttpReply { status: "200 OK", content_type: "application/x-protobuf", body: "", has_binary: true, body_bytes: [] }
@@ -489,15 +574,25 @@ priv fn handle_request(
     // Query APIs
     if req.method == "GET" && route == "/api/overview" {
         let win_ms = parse_i64_default(query_param(req.query, "window_ms"), 3_600_000i64)
-        let since = if win_ms > 0i64 { now_ms - win_ms } else { 0i64 }
-        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_overview_json(since) }
+        let since = if win_ms > 0i64 && win_ms < now_ms { now_ms - win_ms } else { 0i64 }
+        let key = "overview ${win_ms}"
+        if store.report(key, now_ms) is .Some(body) { return HttpReply { status: "200 OK", content_type: "application/json", body } }
+        let t0 = now_epoch_ms()
+        let body = store.query_overview_json(since)
+        store.keep_report(key, body, t0, now_epoch_ms())
+        return HttpReply { status: "200 OK", content_type: "application/json", body }
     }
     if req.method == "GET" && route == "/api/endpoints" {
         let svc = query_param(req.query, "service")
         let win_ms = parse_i64_default(query_param(req.query, "window_ms"), 3_600_000i64)
-        let since = if win_ms > 0i64 { now_ms - win_ms } else { 0i64 }
+        let since = if win_ms > 0i64 && win_ms < now_ms { now_ms - win_ms } else { 0i64 }
         let lim = parse_u64_default(query_param(req.query, "limit"), 50u64)
-        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_endpoints_json(svc, since, lim) }
+        let key = "endpoints ${win_ms} ${lim} ${svc}"
+        if store.report(key, now_ms) is .Some(body) { return HttpReply { status: "200 OK", content_type: "application/json", body } }
+        let t0 = now_epoch_ms()
+        let body = store.query_endpoints_json(svc, since, lim)
+        store.keep_report(key, body, t0, now_epoch_ms())
+        return HttpReply { status: "200 OK", content_type: "application/json", body }
     }
     if req.method == "GET" && route == "/api/timeseries" {
         let svc = query_param(req.query, "service")
@@ -517,12 +612,13 @@ priv fn handle_request(
         return HttpReply { status: "200 OK", content_type: "application/json", body: query_federation_json(cfg) }
     }
     if req.method == "GET" && route == "/api/traces" {
-        let svc = query_param(req.query, "service")
-        let lim = parse_u64_default(query_param(req.query, "limit"), 50u64)
-        return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_traces_json(svc, lim) }
+        return match parse_trace_query(req.query, cfg.redact) {
+            .Ok(q) => HttpReply { status: "200 OK", content_type: "application/json", body: store.query_traces_json(q) }
+            .Err(why) => HttpReply { status: "400 Bad Request", content_type: "application/json", body: "{\"error\":\"${otlp.json_escape(why)}\"}" }
+        }
     }
     if req.method == "GET" && route.starts_with("/api/traces/") {
-        let tid = route[12u64..route.len()].clone()
+        let tid = url_decode(route[12u64..route.len()], false)
         return HttpReply { status: "200 OK", content_type: "application/json", body: store.query_trace_detail_json(tid, cfg.redact) }
     }
     if req.method == "GET" && route == "/api/metrics" {
@@ -798,9 +894,9 @@ priv fn run_background_jobs(
     }
 
     // 5. Periodic retention prune (every 60s)
-    let next_prune_ms = if now_ms - last_prune_ms >= 60_000i64 {
-        store.prune(now_ms, cfg.retention_hours, cfg.max_rows_per_table)
-        now_ms
+    let next_prune_ms = if now_ms - last_prune_ms >= 60_000i64 || store.is_over(cfg.max_rows_per_table) {
+        // A large prune goes on in slices, one per tick.
+        if store.prune(now_ms, cfg.retention_hours, cfg.max_rows_per_table) { last_prune_ms } else { now_ms }
     } else {
         last_prune_ms
     }
@@ -937,6 +1033,7 @@ priv fn process_h2(
                 let raw_target = "/"
                 let auth = ""
                 let content_type = ""
+                let content_encoding = ""
                 for i in 0u64..message.headers.len() {
                     let k = std.text.from_utf8_lossy(message.headers[i].name.view_of())
                     let v = std.text.from_utf8_lossy(message.headers[i].value.view_of())
@@ -944,6 +1041,7 @@ priv fn process_h2(
                     else if k == ":path" { raw_target = v }
                     else if k == "authorization" { auth = v }
                     else if k == "content-type" { content_type = v }
+                    else if k == "content-encoding" { content_encoding = v }
                 }
                 let path = raw_target.clone()
                 let query = ""
@@ -955,7 +1053,7 @@ priv fn process_h2(
                         break
                     }
                 }
-                let parsed = ParsedReq { method, path, query, auth, content_type, body: move message.body, is_ingest_listener: slot.is_ingest_listener }
+                let parsed = ParsedReq { method, path, query, auth, content_type, content_encoding, body: move message.body, is_ingest_listener: slot.is_ingest_listener }
                 let rep = handle_request(parsed, cfg, tls_enabled, peer_mtls_enabled, mut store, trackers, now_ms)
                 let rb: Vec<u8> = if rep.has_binary { move rep.body_bytes } else { vec_from_slice(std.bytes.of_str(rep.body)) }
                 let fields: Vec<http.H2Field> = [
@@ -997,7 +1095,7 @@ priv fn process_h2(
 
 /// Runs the `bloodhound` observability server until terminated.
 pub fn run(cfg: bhconfig.Config) -> u8 needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, crypto.Crypto
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, crypto.Crypto
 } {
     let .Some(addr) = parse_bind(cfg.listen) else {
         std.sys.Stdio.eprintln("bloodhound: invalid listen address: ${cfg.listen}")
@@ -1011,6 +1109,8 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
             return 1u8
         }
     }
+
+    store.max_rows = cfg.max_rows_per_table
 
     let tls_enabled = !cfg.tls_cert.is_empty() && !cfg.tls_key.is_empty()
     let peer_ca_pem: Vec<u8> = if tls_enabled && !cfg.peer_ca.is_empty() {
@@ -1194,8 +1294,15 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     let last_snap_ms = now_epoch_ms()
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
 
+    // SIGTERM and SIGINT end the loop, so that the log is written back before exit. Without a
+    // handler, a container's first process would ignore `docker stop` until it is killed.
+    let sigs: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Term, .Int])?) } catch { std.sys.IoError { .. } => .None }
     let running = true
     while running {
+        if sigs is .Some(w) {
+            let got = try { std.sys.Signals.try_recv(w)? } catch { std.sys.IoError { .. } => .None }
+            if got.is_some() { break }
+        }
         let now_ms = now_epoch_ms()
         if now_ms - last_bg_ms >= 500i64 {
             last_bg_ms = now_ms
@@ -1539,5 +1646,6 @@ pub fn run(cfg: bhconfig.Config) -> u8 needs {
     Vec.drain_with(move tslots) { move st => tls_slot_close(move st) }
     tls_srv_close(move tls_srv)
     store.close()
+    if move sigs is .Some(w) { let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false } }
     0u8
 }

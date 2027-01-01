@@ -32,6 +32,40 @@ pub linear struct Store {
     pub last_snapshot_ms: i64
     pub last_snapshot_key: str
     pub last_snapshot_blake3: str
+    priv span_rows: i64
+    priv next_trace: i64
+    /// Random per start, for maps keyed by text from outside.
+    priv map_key: std.crypto.SipKey
+    priv reports: Vec<Report>
+    /// Span cap that `insert_spans` helps to keep. 0 means none.
+    pub max_rows: u64
+}
+
+/// A rendered dashboard report. Those read every span in their window, and each open tab asks
+/// every 3 seconds, so an expensive one is reused for a while.
+priv struct Report {
+    key: str
+    body: str
+    until_ms: i64
+}
+
+priv const MAX_REPORTS: u64 = 32
+
+/// The report stored under `key`, unless it is too old.
+pub fn Store.report(s: Store, key: str, now_ms: i64) -> Option<str> {
+    for i in 0u64..s.reports.len() {
+        if s.reports[i].key == key && now_ms < s.reports[i].until_ms { return .Some(s.reports[i].body.clone()) }
+    }
+    .None
+}
+
+/// Keeps a report for ten times as long as it took: a cheap one is always fresh, and one
+/// kind of report never takes more than about a tenth of the server's time.
+pub fn Store.keep_report(mut s: Store, key: str, body: str, began_ms: i64, done_ms: i64) {
+    let took = done_ms - began_ms
+    s.reports.retain { r => r.key != key && r.until_ms > began_ms }
+    if took < 20i64 || s.reports.len() >= MAX_REPORTS { return }
+    s.reports.push(Report { key: key.clone(), body: body.clone(), until_ms: done_ms + std.num.min(took, 6_000i64) * 10i64 })
 }
 
 priv fn ensure_dir(path: str) needs { std.sys.Fs } {
@@ -90,6 +124,8 @@ pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } f
     }
     let _p1 = exec_ok(mut db, "PRAGMA journal_mode = WAL")
     let _p2 = exec_ok(mut db, "PRAGMA synchronous = NORMAL")
+    // 16 MiB of log: index pages that change in every request are written back less often.
+    let _p3 = exec_ok(mut db, "PRAGMA wal_autocheckpoint = 4000")
 
     let init_res: Result<bool, bsqlite.Error> = try {
         let _s1 = db.exec("CREATE TABLE IF NOT EXISTS spans (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_span_id TEXT NOT NULL, service TEXT NOT NULL, name TEXT NOT NULL, kind INTEGER NOT NULL, start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, duration_us INTEGER NOT NULL, status_code INTEGER NOT NULL, status_msg TEXT NOT NULL, attrs_json TEXT NOT NULL)")?
@@ -107,6 +143,7 @@ pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } f
 
         let _a1 = db.exec("CREATE TABLE IF NOT EXISTS alert_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, summary TEXT NOT NULL, detail TEXT NOT NULL)")?
         let _a2 = db.exec("CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alert_events (ts_ms DESC)")?
+        ensure_trace_index(mut db, key)?
         .Ok(true)
     } catch { e => .Err(e) }
     if !(init_res is .Ok(_)) {
@@ -114,7 +151,8 @@ pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } f
         fail StoreError { detail: "failed to initialize sqlite schema at ${path}" }
     }
 
-    Store {
+    let next_trace = first_free_trace(mut db) ?? 1i64
+    let s = Store {
         db_path: path,
         db: move db,
         spans_ingested: 0u64,
@@ -126,7 +164,18 @@ pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } f
         last_snapshot_ms: 0i64,
         last_snapshot_key: "",
         last_snapshot_blake3: "",
+        span_rows: 0i64,
+        next_trace,
+        map_key: key,
+        reports: [],
+        max_rows: 0u64,
     }
+    s.recount()
+    // The engine proves each index once before its first DELETE, about 2 s at a million spans.
+    // Do that before the server starts to listen, not in the middle of ingest.
+    let none: Vec<bsqlite.OwnedVal> = [.Text([0xffu8])] // never equal: a stored id is UTF-8
+    let _w1 = exec_params_ok(mut s.db, "DELETE FROM spans WHERE trace_id = ?1", none.view_of())
+    s
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
@@ -147,7 +196,7 @@ pub fn Store.record_snapshot(mut s: Store, ts_ms: i64, key: str, blake3_hex: str
 }
 
 pub fn Store.stats(s: Store) -> StoreStats needs { std.sys.Fs } {
-    let sz = try { std.sys.Fs.read(s.db_path)?.len() } catch { std.sys.IoError { .. } => 0u64 }
+    let sz = try { std.sys.Fs.stat(s.db_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
     StoreStats {
         spans_ingested: s.spans_ingested,
         metrics_ingested: s.metrics_ingested,
@@ -161,35 +210,57 @@ pub fn Store.stats(s: Store) -> StoreStats needs { std.sys.Fs } {
 
 pub fn Store.insert_spans(mut s: Store, spans: [otlp.Span], now_ms: i64) -> u64 needs { std.sys.Fs } {
     if spans.is_empty() { return 0u64 }
-    let inserted = 0u64
-    let _b = exec_ok(mut s.db, "BEGIN")
-    for i in 0u64..spans.len() {
-        let sp = spans[i]
-        let ts_ms = if sp.start_ns > 0i64 { sp.start_ns / 1_000_000i64 } else { now_ms }
-        let params: Vec<bsqlite.OwnedVal> = [
-            .Int(ts_ms),
-            txt(sp.trace_id),
-            txt(sp.span_id),
-            txt(sp.parent_span_id),
-            txt(sp.service),
-            txt(sp.name),
-            .Int(sp.kind),
-            .Int(sp.start_ns),
-            .Int(sp.end_ns),
-            .Int(sp.duration_us),
-            .Int(sp.status_code),
-            txt(sp.status_msg),
-            txt(sp.attrs_json),
-        ]
-        if exec_params_ok(
-            mut s.db,
-            "INSERT INTO spans (ts_ms, trace_id, span_id, parent_span_id, service, name, kind, start_ns, end_ns, duration_us, status_code, status_msg, attrs_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params.view_of(),
-        ) { inserted = inserted + 1u64 }
+    // Ingest that outruns the periodic prune pays for its own room, so the file stays bounded.
+    if s.is_over(s.max_rows) {
+        let _ = s.prune_slice(0i64, s.max_rows.to_i64(), spans.len().to_i64() * 2i64)
     }
-    let _c = exec_ok(mut s.db, "COMMIT")
-    s.spans_ingested = s.spans_ingested + inserted
-    inserted
+    let _b = exec_ok(mut s.db, "BEGIN")
+    let first_trace = s.next_trace
+    let done: Result<u64, bsqlite.Error> = try {
+        let rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.with_capacity(spans.len())
+        let resources: Vec<Vec<bsqlite.OwnedVal>> = []
+        let res_json = "{}"
+        let res_id = 0i64
+        index_spans(mut s.db, s.map_key, spans, mut s.next_trace, now_ms)?
+        for i in 0u64..spans.len() {
+            let sp = spans[i]
+            if sp.resource_json != res_json {
+                res_json = sp.resource_json.clone()
+                res_id = otlp.term_hash(.Attribute, "", res_json)
+                resources.push([.Int(res_id), txt(res_json), .Int(s.next_trace - 1i64)])
+            }
+            let ts_ms = if sp.start_ns > 0i64 { sp.start_ns / 1_000_000i64 } else { now_ms }
+            rows.push([
+                .Int(ts_ms),
+                txt(sp.trace_id),
+                txt(sp.span_id),
+                txt(sp.parent_span_id),
+                txt(sp.service),
+                txt(sp.name),
+                .Int(sp.kind),
+                .Int(sp.start_ns),
+                .Int(sp.end_ns),
+                .Int(sp.duration_us),
+                .Int(sp.status_code),
+                txt(sp.status_msg),
+                txt(sp.attrs_json),
+                txt(sp.links_json),
+                .Int(if res_json == "{}" { 0i64 } else { res_id }),
+            ])
+        }
+        let _ = run_rows(mut s.db, "INSERT INTO resources (id, attrs_json, last_trace) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET last_trace = excluded.last_trace", resources.view_of())?
+        .Ok(run_rows(mut s.db, "INSERT INTO spans (ts_ms, trace_id, span_id, parent_span_id, service, name, kind, start_ns, end_ns, duration_us, status_code, status_msg, attrs_json, links_json, resource) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)", rows.view_of())?)
+    } catch { e => .Err(e) }
+    if done is .Ok(inserted) {
+        if exec_ok(mut s.db, "COMMIT") {
+            s.spans_ingested = s.spans_ingested + inserted
+            s.span_rows = s.span_rows + inserted.to_i64()
+            return inserted
+        }
+    }
+    let _r = exec_ok(mut s.db, "ROLLBACK")
+    s.next_trace = first_trace
+    0u64
 }
 
 pub fn Store.insert_metrics(mut s: Store, samples: [otlp.MetricSample]) -> u64 needs { std.sys.Fs } {
@@ -257,22 +328,6 @@ pub fn Store.insert_alert_event(mut s: Store, ev: alert.Event) needs { std.sys.F
         "INSERT INTO alert_events (ts_ms, name, kind, state, summary, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params.view_of(),
     ) { s.alerts_recorded = s.alerts_recorded + 1u64 }
-}
-
-/// Prunes records older than `retention_hours` and caps each table to `max_rows`.
-pub fn Store.prune(mut s: Store, now_ms: i64, retention_hours: u64, max_rows: u64) needs { std.sys.Fs } {
-    let cutoff = now_ms - (retention_hours.to_i64() * 3_600_000i64)
-    let p_cut: Vec<bsqlite.OwnedVal> = [.Int(cutoff)]
-    let _d1 = exec_params_ok(mut s.db, "DELETE FROM spans WHERE ts_ms < ?1", p_cut.view_of())
-    let _d2 = exec_params_ok(mut s.db, "DELETE FROM metrics WHERE ts_ms < ?1", p_cut.view_of())
-    let _d3 = exec_params_ok(mut s.db, "DELETE FROM logs WHERE ts_ms < ?1", p_cut.view_of())
-    if max_rows > 0u64 {
-        let p_lim: Vec<bsqlite.OwnedVal> = [.Int(max_rows.to_i64())]
-        let _c1 = exec_params_ok(mut s.db, "DELETE FROM spans WHERE id NOT IN (SELECT id FROM spans ORDER BY id DESC LIMIT ?1)", p_lim.view_of())
-        let _c2 = exec_params_ok(mut s.db, "DELETE FROM metrics WHERE id NOT IN (SELECT id FROM metrics ORDER BY id DESC LIMIT ?1)", p_lim.view_of())
-        let _c3 = exec_params_ok(mut s.db, "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT ?1)", p_lim.view_of())
-    }
-    s.prunes_total = s.prunes_total + 1u64
 }
 
 /// Returns per-service Golden Signals JSON (`services: [{service, spans, errors, error_rate_pct, avg_us, max_us}]`).
@@ -587,43 +642,6 @@ pub fn Store.service_error_rate_pct(mut s: Store, service: str, since_ms: i64) -
     }
 }
 
-/// Returns recent grouped traces JSON for the Trace Explorer list.
-pub fn Store.query_traces_json(mut s: Store, service_filter: str, limit: u64) -> str needs { std.sys.Fs } {
-    let lim = if limit == 0u64 || limit > 200u64 { 50u64 } else { limit }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"traces\":[")
-    let _res: Result<bool, bsqlite.Error> = try {
-        let rs = if service_filter.is_empty() {
-            let p: Vec<bsqlite.OwnedVal> = [.Int(lim.to_i64())]
-            s.db.query_params(
-                "SELECT trace_id, MIN(service), MIN(name), COUNT(*), MAX(duration_us), MAX(status_code), MAX(ts_ms) FROM spans GROUP BY trace_id ORDER BY MAX(ts_ms) DESC LIMIT ?1",
-                p.view_of(),
-            )?
-        } else {
-            let p: Vec<bsqlite.OwnedVal> = [txt(service_filter), .Int(lim.to_i64())]
-            s.db.query_params(
-                "SELECT trace_id, MIN(service), MIN(name), COUNT(*), MAX(duration_us), MAX(status_code), MAX(ts_ms) FROM spans WHERE service = ?1 GROUP BY trace_id ORDER BY MAX(ts_ms) DESC LIMIT ?2",
-                p.view_of(),
-            )?
-        }
-        for i in 0u64..rs.rows.len() {
-            let row = rs.rows[i]
-            if row.vals.len() < 7u64 { continue }
-            if i > 0u64 { out.push_byte(44u8) }
-            out.push_str("{\"trace_id\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[0])))
-            out.push_str("\",\"service\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[1])))
-            out.push_str("\",\"name\":\"")
-            out.push_str(otlp.json_escape(val_str(row.vals[2])))
-            out.push_str("\",\"spans\":${val_i64(row.vals[3])},\"duration_us\":${val_i64(row.vals[4])},\"status_code\":${val_i64(row.vals[5])},\"ts_ms\":${val_i64(row.vals[6])}}")
-        }
-        .Ok(true)
-    } catch { e => .Err(e) }
-    out.push_str("]}")
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 /// Returns all spans for a single `trace_id` ordered chronologically for the Waterfall viewer.
 pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str, redact: bool) -> str needs { std.sys.Fs } {
     let p: Vec<bsqlite.OwnedVal> = [txt(trace_id)]
@@ -633,12 +651,12 @@ pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str, redact: bool) 
     out.push_str("\",\"spans\":[")
     let _res: Result<bool, bsqlite.Error> = try {
         let rs = s.db.query_params(
-            "SELECT span_id, parent_span_id, service, name, kind, start_ns, end_ns, duration_us, status_code, status_msg, attrs_json, ts_ms FROM spans WHERE trace_id = ?1 ORDER BY start_ns ASC, id ASC LIMIT 500",
+            "SELECT span_id, parent_span_id, service, name, kind, start_ns, end_ns, duration_us, status_code, status_msg, attrs_json, ts_ms, links_json, (SELECT attrs_json FROM resources WHERE resources.id = spans.resource) FROM spans WHERE trace_id = ?1 ORDER BY start_ns ASC, id ASC LIMIT 500",
             p.view_of(),
         )?
         for i in 0u64..rs.rows.len() {
             let row = rs.rows[i]
-            if row.vals.len() < 12u64 { continue }
+            if row.vals.len() < 14u64 { continue }
             if i > 0u64 { out.push_byte(44u8) }
             let aj = val_str(row.vals[10])
             let raw_aj = if aj.starts_with("{") { aj } else { "{}" }
@@ -657,6 +675,14 @@ pub fn Store.query_trace_detail_json(mut s: Store, trace_id: str, redact: bool) 
             out.push_str(otlp.json_escape(safe_sm))
             out.push_str("\",\"attributes\":")
             out.push_str(safe_aj)
+            let rj = val_str(row.vals[13])
+            let raw_rj = if rj.starts_with("{") { rj } else { "{}" }
+            out.push_str(",\"resource\":")
+            out.push_str(if redact { otlp.redact_json_object(raw_rj) } else { raw_rj })
+            let lj = val_str(row.vals[12])
+            let raw_lj = if lj.starts_with("[") { lj } else { "[]" }
+            out.push_str(",\"links\":")
+            out.push_str(if redact { otlp.redact_links_json(raw_lj) } else { raw_lj })
             out.push_str(",\"ts_ms\":${val_i64(row.vals[11])}}")
         }
         .Ok(true)
