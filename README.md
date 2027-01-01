@@ -1,10 +1,97 @@
 # bloodhound
 
+> **This is a modified fork of Matt Croydon's bloodhound** (version 0.1.7), not the original project. It adds trace search by attribute, span links, a container image and Linux arm64 binaries, see [What this fork adds](#what-this-fork-adds). Please don't take problems with this fork to the original project.
+
 **Pure-Blood observability, distributed tracing, HDR latency percentiles, metrics, logs & alerting** (`Blood 0.0.28`, `0 unsafe`, `0` lint findings, MIT licensed) — a small, powerful Datadog-in-a-box built for [Bloodstack](https://bloodstack.org).
 
 Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single native binary** backed by pure-Blood SQLite 3 (`bsqlite`), statically-linked **AWS-LC TLS 1.3 & Ed25519 Peer mTLS**, multiplexed **HTTP/2 (`h2`/`h2c`)**, **`b4` (`4+2` RS) cold snapshot archiving**, an embedded **`blood-web` dashboard**, and a live **`--top` TUI**.
 
 *(Note: `bloodhound` is a Bloodstack observability server — unrelated to SpecterOps's Active Directory security tool.)*
+
+## Run it
+
+```sh
+docker run -d --name bloodhound -p 127.0.0.1:4317:4317 -p 127.0.0.1:4318:4318 \
+  -v bloodhound-data:/data ghcr.io/kevinmichaelchen/bloodhound:0.1.7-fork.1
+```
+
+Send OTLP/gRPC to `:4317` or OTLP/HTTP (JSON or protobuf) to `:4318`, and open <http://127.0.0.1:4318/>. With Compose:
+
+```yaml
+services:
+  bloodhound:
+    image: ghcr.io/kevinmichaelchen/bloodhound:0.1.7-fork.1
+    ports:
+      - "127.0.0.1:4317:4317" # OTLP/gRPC
+      - "127.0.0.1:4318:4318" # OTLP/HTTP, API and web UI
+    volumes:
+      - bloodhound-data:/data
+    # command: ["--max-rows", "200000"] # added to the image's own options
+volumes:
+  bloodhound-data:
+```
+
+- The image runs as user 65532 without a shell and has a health check (`bloodhound query health`). A bind mount for `/data` must be writable for that user.
+- Inside the container it listens on all addresses, with no login. Publish the ports on `127.0.0.1` as above, or read about `--ingest-token`, `--readonly-ui` and `--redact` below before you open them to others.
+- Binaries for macOS arm64, Linux x86_64 and Linux arm64 with SHA-256 checksums are on the releases page. The Linux ones need glibc 2.38 or newer (Ubuntu 24.04, Debian 13).
+
+## What this fork adds
+
+### Search traces by attribute
+
+In the Traces tab, over HTTP and on the command line. Every condition is an exact `key=value` match on a span attribute or a resource attribute, and all of them can be combined with service, time range and errors only.
+
+```sh
+curl 'http://127.0.0.1:4318/api/traces?attr=app.org.id%3Dorg_1&attr=http.route%3D%2Fv1%2Forders&service=web&status=error&since=1700000000000&until=1700003600000&limit=50'
+bloodhound query traces --attr app.org.id=org_1 --service web --errors --since 15m
+bloodhound query trace 0af7651916cd43dd8448eb211c80319c
+```
+
+```json
+{"traces":[{"trace_id":"0af7651916cd43dd8448eb211c80319c","service":"web","name":"web.call","spans":2,"errors":1,"duration_us":6000,"status_code":2,"ts_ms":1700000000000}]}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `attr` | `key=value`, URL-encoded, up to 16 times. Numbers and booleans are written as in JSON (`200`, `true`). |
+| `service` | a service that takes part in the trace |
+| `status=error` | traces with a failed span |
+| `since`, `until` | start of the trace, Unix milliseconds |
+| `limit` | default 50, at most 200 |
+
+A trace matches when, for each condition, at least one of its spans meets it. Different spans may meet different conditions. A wrong parameter gets a 400. Limits: a key that contains `=` cannot be searched, arrays and maps have no searchable value, and the first 256 attributes of a span or resource are indexed.
+
+### Span links
+
+Links are stored from JSON, protobuf and gRPC, returned as `links` in `GET /api/traces/<id>`, and can be clicked in the span inspector. The resource attributes of each span are returned as `resource`. `/#trace=<id>` in the web UI opens a trace directly.
+
+### Retention
+
+The default cap is now 1,000,000 rows per table (`--max-rows`, was 50,000) next to the unchanged 24 hours (`--retention-hours`). The oldest rows go first. One million spans with 13 attributes each take about 620 MB. Under load the table can be up to 5% over the cap for a moment.
+
+### Other changes
+
+- `--redact` covers links, resource attributes and the search: a hidden attribute cannot be searched, so nobody can confirm a guess.
+- gzip request bodies over HTTP and gRPC, up to 32 MiB unpacked.
+- Text from telemetry can no longer run as script in the web UI.
+- `SIGTERM` closes the database cleanly.
+- A database of 0.1.7 is upgraded when it is opened. Going back to 0.1.7 works, but spans written by 0.1.7 after that are not searchable.
+
+### Measured
+
+On an Apple Silicon laptop, one client sending OTLP/HTTP JSON in batches, 18 spans per trace, 8 span and 5 resource attributes each:
+
+| | 0.1.7 | this fork |
+|---|---:|---:|
+| Ingest up to 1,000,000 spans | 32,000 spans/s | 35,100 spans/s |
+| Slowest request meanwhile | 74 ms | 90 ms |
+| Database size at 1,000,000 spans | 526 MB | 629 MB |
+| Ingest at the 1,000,000 cap, oldest spans pruned meanwhile | not measured | 19,900 spans/s, slowest request 135 ms |
+| Search at 1,000,000 spans (12 kinds) | no search | median 0.3 to 2.9 ms, slowest 3.2 ms |
+
+Ingest is faster in spite of the index because spans are now written with prepared statements.
+
+`python3 tools/bloodhound_bench.py ./target/bloodhound --spans 1000000` repeats it. `tools/bloodhound_trace_probe.py`, `tools/bloodhound_ui_check.mjs` (headless Chrome) and `tools/docker_check.sh` are the tests for the above.
 
 ## Highlights
 
