@@ -55,10 +55,10 @@ pub fn TopState.apply_health_json(mut st: TopState, json_text: str) {
             if k == "version" && (vk is .Str) { st.version = f.value.as_str()? }
             else if k == "tls" && (vk is .Bool) { st.tls_enabled = f.value.as_bool()? }
             else if k == "readonly_ui" && (vk is .Bool) { st.readonly_ui = f.value.as_bool()? }
-            else if k == "spans_ingested" && (vk is .Number) { st.spans_ingested = f.value.as_i64()?.to_u64() }
-            else if k == "metrics_ingested" && (vk is .Number) { st.metrics_ingested = f.value.as_i64()?.to_u64() }
-            else if k == "logs_ingested" && (vk is .Number) { st.logs_ingested = f.value.as_i64()?.to_u64() }
-            else if k == "alerts_recorded" && (vk is .Number) { st.alerts_recorded = f.value.as_i64()?.to_u64() }
+            else if (k == "spans_ingested" || k == "spans_stored") && (vk is .Number) { st.spans_ingested = f.value.as_i64()?.to_u64() }
+            else if (k == "metrics_ingested" || k == "metrics_stored") && (vk is .Number) { st.metrics_ingested = f.value.as_i64()?.to_u64() }
+            else if (k == "logs_ingested" || k == "logs_stored") && (vk is .Number) { st.logs_ingested = f.value.as_i64()?.to_u64() }
+            else if (k == "alerts_recorded" || k == "alerts_stored") && (vk is .Number) { st.alerts_recorded = f.value.as_i64()?.to_u64() }
             else if k == "snapshots_uploaded" && (vk is .Number) { st.snapshots_uploaded = f.value.as_i64()?.to_u64() }
             else if k == "db_size_bytes" && (vk is .Number) { st.db_size_bytes = f.value.as_i64()?.to_u64() }
         }

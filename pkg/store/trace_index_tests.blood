@@ -196,3 +196,34 @@ test "hostile span values are stored without a trap" {
         }
     }
 }
+
+test "the stored counts follow inserts, pruning and a reopen" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = Store.open("/stored")?
+            let samples: Vec<otlp.MetricSample> = []
+            let logs: Vec<otlp.LogRecord> = []
+            for i in 0i64..10i64 {
+                // The first four of each are more than an hour old.
+                let ts_ms = if i < 4i64 { T0 - 7_200_000i64 } else { T0 }
+                samples.push(otlp.MetricSample { ts_ms, service: "web", name: "m", metric_type: "gauge", value: 1.0, labels_json: "{}" })
+                logs.push(otlp.LogRecord { ts_ms, service: "web", severity: "INFO", body: "b", trace_id: "", span_id: "", attrs_json: "{}" })
+            }
+            assert s.insert_spans([tspan("a", "", "web", T0, 1i64, "{}")], T0) == 1u64
+            assert s.insert_metrics(samples.view_of()) == 10u64
+            assert s.insert_logs(logs[0u64..9u64]) == 9u64
+            s.insert_alert_event(alert.Event { ts_ms: T0, name: "n", kind: "k", state: "firing", summary: "", detail: "" })
+            assert s.stored_json() == "\"spans_stored\":1,\"metrics_stored\":10,\"logs_stored\":9,\"alerts_stored\":1"
+            while s.prune(T0, 1u64, 0u64) {}
+            assert s.stored_json() == "\"spans_stored\":1,\"metrics_stored\":6,\"logs_stored\":5,\"alerts_stored\":1"
+            while s.prune(T0, 1u64, 3u64) {}
+            let want = "\"spans_stored\":1,\"metrics_stored\":3,\"logs_stored\":3,\"alerts_stored\":1"
+            assert s.stored_json() == want
+            s.close()
+            let again = Store.open("/stored")?
+            assert again.stored_json() == want
+            assert again.query_overview_json(0i64).contains(want)
+            again.close()
+        }
+    }
+}
