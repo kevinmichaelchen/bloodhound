@@ -73,9 +73,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.ref }}
-          fetch-tags: true
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -90,6 +87,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # The checkout may hold a plain tag, the notes are in the annotated one.
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git tag -l --format='%(contents:body)' "${GITHUB_REF_NAME}" > notes.md
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             dist/bloodhound-*.tar.gz \
@@ -97,7 +97,7 @@ jobs:
             dist/SHA256SUMS.txt \
             --title "bloodhound ${GITHUB_REF_NAME}" \
             --verify-tag \
-            --notes-from-tag
+            --notes-file notes.md
 
   image:
     name: Publish Docker image
