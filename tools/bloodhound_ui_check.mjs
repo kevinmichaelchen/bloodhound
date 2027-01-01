@@ -25,6 +25,7 @@ const check = (ok, what, got) => { if (!ok) throw new Error(`FAILED: ${what}${go
 
 async function startServer(...flags) {
   const port = await freePort();
+  // A later --data in flags wins.
   procs.push(spawn(bin, ['server', '--listen', `127.0.0.1:${port}`, '--data', join(dir, String(port)), ...flags], { stdio: 'ignore' }));
   for (let i = 0; i < 100; i++) { try { if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) return `http://127.0.0.1:${port}`; } catch {} await sleep(50); }
   throw new Error('server did not start');
@@ -165,6 +166,21 @@ async function main() {
   await p.until(listed(1), 'redacted, read-only: search by a visible value');
   await p.type('#trace-attr', 'server.port=8381');
   await p.until(`document.querySelector('#trace-rows').textContent.includes('redacted and cannot be searched')`, 'redacted, read-only: a hidden value cannot be searched');
+
+  // The numbers at the top, on a server that was restarted with data in its database.
+  const data = join(dir, 'restarted');
+  const first = await startServer('--data', data), proc = procs.at(-1);
+  await seed(first);
+  const cards = `['spans','metrics','logs'].map(k=>document.querySelector('#st-'+k).textContent).join()`;
+  await p.goto(first + '/');
+  await p.until(`${cards}==='124,1,1'`, 'the cards count spans, metrics and logs');
+  await new Promise(r => { proc.on('exit', r); proc.kill(); });
+  const restarted = await startServer('--data', data);
+  await p.goto(restarted + '/#trace=' + T);
+  await p.until(`document.querySelectorAll('.wf-row').length===18&&${cards}==='124,1,1'`, 'a trace link opened after a restart shows the trace and the same cards');
+  await p.goto('about:blank');
+  await p.goto(restarted + '/');
+  await p.until(`${cards}==='124,1,1'`, 'the plain page shows the same cards');
 
   check(await p.run(`window.__pwned===undefined&&!document.querySelector('img,.wrap script')`), 'no injected script or element');
   check(p.errors.length === 0, 'no script errors', p.errors);

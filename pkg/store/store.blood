@@ -32,7 +32,11 @@ pub linear struct Store {
     pub last_snapshot_ms: i64
     pub last_snapshot_key: str
     pub last_snapshot_blake3: str
+    // Rows in the tables now. The counters above start at 0 with each process, these do not.
     priv span_rows: i64
+    priv metric_rows: i64
+    priv log_rows: i64
+    priv alert_rows: i64
     priv next_trace: i64
     /// Random per start, for maps keyed by text from outside.
     priv map_key: std.crypto.SipKey
@@ -165,6 +169,9 @@ pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Random } f
         last_snapshot_key: "",
         last_snapshot_blake3: "",
         span_rows: 0i64,
+        metric_rows: 0i64,
+        log_rows: 0i64,
+        alert_rows: 0i64,
         next_trace,
         map_key: key,
         reports: [],
@@ -206,6 +213,11 @@ pub fn Store.stats(s: Store) -> StoreStats needs { std.sys.Fs } {
         snapshots_uploaded: s.snapshots_uploaded,
         db_size_bytes: sz,
     }
+}
+
+/// The fields `*_stored`: how many rows each table holds, for the dashboard, `/health` and `--top`.
+pub fn Store.stored_json(s: Store) -> str {
+    "\"spans_stored\":${s.span_rows},\"metrics_stored\":${s.metric_rows},\"logs_stored\":${s.log_rows},\"alerts_stored\":${s.alert_rows}"
 }
 
 pub fn Store.insert_spans(mut s: Store, spans: [otlp.Span], now_ms: i64) -> u64 needs { std.sys.Fs } {
@@ -285,6 +297,7 @@ pub fn Store.insert_metrics(mut s: Store, samples: [otlp.MetricSample]) -> u64 n
     }
     let _c = exec_ok(mut s.db, "COMMIT")
     s.metrics_ingested = s.metrics_ingested + inserted
+    s.metric_rows = s.metric_rows + inserted.to_i64()
     inserted
 }
 
@@ -311,6 +324,7 @@ pub fn Store.insert_logs(mut s: Store, logs: [otlp.LogRecord]) -> u64 needs { st
     }
     let _c = exec_ok(mut s.db, "COMMIT")
     s.logs_ingested = s.logs_ingested + inserted
+    s.log_rows = s.log_rows + inserted.to_i64()
     inserted
 }
 
@@ -327,7 +341,10 @@ pub fn Store.insert_alert_event(mut s: Store, ev: alert.Event) needs { std.sys.F
         mut s.db,
         "INSERT INTO alert_events (ts_ms, name, kind, state, summary, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params.view_of(),
-    ) { s.alerts_recorded = s.alerts_recorded + 1u64 }
+    ) {
+        s.alerts_recorded = s.alerts_recorded + 1u64
+        s.alert_rows = s.alert_rows + 1i64
+    }
 }
 
 /// Returns per-service Golden Signals JSON (`services: [{service, spans, errors, error_rate_pct, avg_us, max_us}]`).
@@ -370,7 +387,7 @@ pub fn Store.query_overview_json(mut s: Store, since_ms: i64) -> str needs { std
         .Ok(true)
     } catch { e => .Err(e) }
     let st = s.stats()
-    out.push_str("],\"totals\":{\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},\"snapshots_uploaded\":${st.snapshots_uploaded},\"db_size_bytes\":${st.db_size_bytes}}}")
+    out.push_str("],\"totals\":{\"spans_ingested\":${st.spans_ingested},\"metrics_ingested\":${st.metrics_ingested},\"logs_ingested\":${st.logs_ingested},\"alerts_recorded\":${st.alerts_recorded},${s.stored_json()},\"snapshots_uploaded\":${st.snapshots_uploaded},\"db_size_bytes\":${st.db_size_bytes}}}")
     std.text.from_utf8_lossy(out.view_of())
 }
 

@@ -12,7 +12,7 @@ Replaces Prometheus + Grafana + Tempo + Loki + Alertmanager with a **single nati
 
 ```sh
 docker run -d --name bloodhound -p 127.0.0.1:4317:4317 -p 127.0.0.1:4318:4318 \
-  -v bloodhound-data:/data ghcr.io/kevinmichaelchen/bloodhound:0.1.7-fork.1
+  -v bloodhound-data:/data ghcr.io/kevinmichaelchen/bloodhound:0.1.7-fork.2
 ```
 
 Send OTLP/gRPC to `:4317` or OTLP/HTTP (JSON or protobuf) to `:4318`, and open <http://127.0.0.1:4318/>. With Compose:
@@ -20,7 +20,7 @@ Send OTLP/gRPC to `:4317` or OTLP/HTTP (JSON or protobuf) to `:4318`, and open <
 ```yaml
 services:
   bloodhound:
-    image: ghcr.io/kevinmichaelchen/bloodhound:0.1.7-fork.1
+    image: ghcr.io/kevinmichaelchen/bloodhound:0.1.7-fork.2
     ports:
       - "127.0.0.1:4317:4317" # OTLP/gRPC
       - "127.0.0.1:4318:4318" # OTLP/HTTP, API and web UI
@@ -75,6 +75,8 @@ The default cap is now 1,000,000 rows per table (`--max-rows`, was 50,000) next 
 - gzip request bodies over HTTP and gRPC, up to 32 MiB unpacked.
 - Text from telemetry can no longer run as script in the web UI.
 - `SIGTERM` closes the database cleanly.
+- The numbers at the top of the dashboard and in `--top` are the rows stored now, so they survive a restart and go down with retention: `*_stored` in `/api/overview` and `/health`. `*_ingested` there and in `/metrics` still count from the start of the process.
+- `server --help` and `restore --help` print the help, also as `docker run --rm <image> --help`.
 - A database of 0.1.7 is upgraded when it is opened. Going back to 0.1.7 works, but spans written by 0.1.7 after that are not searchable.
 
 ### Measured

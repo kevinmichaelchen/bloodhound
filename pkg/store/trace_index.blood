@@ -456,20 +456,26 @@ priv fn prune_index(mut s: Store, slice: i64) -> bool needs { std.sys.Fs } fails
     false
 }
 
+/// Deletes rows older than `cutoff_ms` and the oldest above `cap`. Returns how many were deleted.
+priv fn prune_table(mut db: bsqlite.Database, table: str, cutoff_ms: i64, cap: i64) -> i64 needs { std.sys.Fs } {
+    let before = db.total_changes()
+    let p_cut: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
+    let _d = exec_params_ok(mut db, "DELETE FROM ${table} WHERE ts_ms < ?1", p_cut.view_of())
+    if cap > 0i64 {
+        let p_cap: Vec<bsqlite.OwnedVal> = [.Int(cap)]
+        let _c = exec_params_ok(mut db, "DELETE FROM ${table} WHERE id <= (SELECT MAX(id) FROM ${table}) - ?1", p_cap.view_of())
+    }
+    db.total_changes() - before
+}
+
 /// Removes data older than `retention_hours` and keeps at most `max_rows` spans, metric samples
 /// and logs each. One call does a bounded amount of work and returns whether to call again soon.
 pub fn Store.prune(mut s: Store, now_ms: i64, retention_hours: u64, max_rows: u64) -> bool needs { std.sys.Fs } {
     let hours = std.num.min(retention_hours, 1_000_000u64).to_i64()
     let cutoff_ms = now_ms - hours * 3_600_000i64
     let cap = std.num.min(max_rows, 1_000_000_000_000u64).to_i64()
-    let p_cut: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
-    let _d2 = exec_params_ok(mut s.db, "DELETE FROM metrics WHERE ts_ms < ?1", p_cut.view_of())
-    let _d3 = exec_params_ok(mut s.db, "DELETE FROM logs WHERE ts_ms < ?1", p_cut.view_of())
-    if cap > 0i64 {
-        let p_cap: Vec<bsqlite.OwnedVal> = [.Int(cap)]
-        let _c2 = exec_params_ok(mut s.db, "DELETE FROM metrics WHERE id <= (SELECT MAX(id) FROM metrics) - ?1", p_cap.view_of())
-        let _c3 = exec_params_ok(mut s.db, "DELETE FROM logs WHERE id <= (SELECT MAX(id) FROM logs) - ?1", p_cap.view_of())
-    }
+    s.metric_rows = s.metric_rows - prune_table(mut s.db, "metrics", cutoff_ms, cap)
+    s.log_rows = s.log_rows - prune_table(mut s.db, "logs", cutoff_ms, cap)
     s.prunes_total = s.prunes_total + 1u64
     s.prune_slice(ms_to_ns(cutoff_ms), cap, PRUNE_SLICE)
 }
@@ -489,9 +495,12 @@ fn Store.prune_slice(mut s: Store, cutoff_ns: i64, cap: i64, slice: i64) -> bool
 
 /// Reads the counters that are kept in memory back from the tables.
 fn Store.recount(mut s: Store) needs { std.sys.Fs } {
-    let _ok: Result<bool, bsqlite.Error> = try {
-        let rs = s.db.query("SELECT COUNT(*) FROM spans")?
-        if !rs.rows.is_empty() { s.span_rows = val_i64(rs.rows[0].vals[0]) }
-        .Ok(true)
-    } catch { e => .Err(e) }
+    s.span_rows = count_rows(mut s.db, "spans") ?? s.span_rows
+    s.metric_rows = count_rows(mut s.db, "metrics") ?? s.metric_rows
+    s.log_rows = count_rows(mut s.db, "logs") ?? s.log_rows
+    s.alert_rows = count_rows(mut s.db, "alert_events") ?? s.alert_rows
+}
+
+priv fn count_rows(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    val_i64(db.query("SELECT COUNT(*) FROM ${table}")?.rows[0].vals[0])
 }

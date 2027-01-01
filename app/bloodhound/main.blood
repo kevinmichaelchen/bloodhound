@@ -224,6 +224,9 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             cfg.data_dir = args[j + 1u64].clone(); j = j + 2u64
         } else if a == "--ingest-token" && j + 1u64 < args.len() {
             cfg.ingest_token = args[j + 1u64].clone(); j = j + 2u64
+        } else if a == "--help" || a == "-h" {
+            print_usage()
+            return 0u8
         } else if a == "--readonly-ui" {
             cfg.readonly_ui = true; j = j + 1u64
         } else if a == "--redact" {

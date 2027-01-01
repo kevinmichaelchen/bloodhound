@@ -19,11 +19,20 @@ healthy() {
 }
 
 docker volume create "$NAME" >/dev/null
+# In the background, so that a server started by mistake is stopped and not waited for.
+# shellcheck disable=SC2086
+docker run -d $PLATFORM --name "$NAME" --read-only --cap-drop ALL "$IMAGE" --help >/dev/null
+for _ in $(seq 20); do [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = false ] && break; sleep 0.5; done
+[ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$NAME")" = "exited 0" ] || fail "--help does not exit with 0"
+docker logs "$NAME" 2>&1 | grep -q '^Usage:' || fail "--help prints no help"
+docker rm -f "$NAME" >/dev/null
+echo "[PASS] --help prints the help and exits with 0"
+
 # shellcheck disable=SC2086
 docker run -d $PLATFORM --name "$NAME" --read-only --cap-drop ALL -v "$NAME:/data" \
-  -p 127.0.0.1::4317 -p 127.0.0.1::4318 "$IMAGE" >/dev/null
+  -p 127.0.0.1::4317 -p 127.0.0.1::4318 "$IMAGE" --max-rows 200000 >/dev/null
 healthy
-echo "[PASS] healthy, non-root ($(docker inspect -f '{{.Config.User}}' "$NAME")), read-only root file system"
+echo "[PASS] healthy with an extra option, non-root ($(docker inspect -f '{{.Config.User}}' "$NAME")), read-only root file system"
 
 URL="http://$(docker port "$NAME" 4318/tcp)"
 NOW="$(date +%s)"
@@ -47,4 +56,5 @@ docker start "$NAME" >/dev/null
 healthy
 URL="http://$(docker port "$NAME" 4318/tcp)"
 curl -fsS "$URL/api/traces?attr=app.org.id%3Dorg_1" | grep -q 0af7651916cd43dd8448eb211c80319c || fail "trace lost after a restart"
-echo "[PASS] stopped cleanly, the trace is still there after a restart"
+curl -fsS "$URL/api/overview" | grep -Eq '"spans_stored":[1-9]' || fail "the summary counts nothing after a restart"
+echo "[PASS] stopped cleanly, the trace is still there and counted after a restart"
